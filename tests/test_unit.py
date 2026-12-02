@@ -138,8 +138,24 @@ class TestDraftDetection(unittest.TestCase):
         with_draft = f"⏺ ALPHA\n{div}\n❯\xa0fix the login bug\n{div}\n  status bar\n"
         self.assertTrue(hh.detect_draft("claude", with_draft))
 
+        short_draft = f"⏺ Done\n{div}\n❯\xa0can\n{div}\n  status bar\n"
+        self.assertTrue(hh.detect_draft("claude", short_draft))
+
+        suggestion = f"⏺ Done\n{div}\n❯\xa0run the tests  ↵ send\n{div}\n  status bar\n"
+        self.assertFalse(hh.detect_draft("claude", suggestion))
+
+        # ASCII markdown horizontal rule / table separator must not fool input box detection.
+        ascii_table = (
+            "ADDR KIND\n"
+            "----------------------------------------\n"
+            "t1 claude\n"
+            "----------------------------------------\n"
+            f"{div}\n❯\xa0\n{div}\n"
+        )
+        self.assertFalse(hh.detect_draft("claude", ascii_table))
+
     def test_agy_empty_placeholder_and_draft(self):
-        div = "─" * 80
+        div = "─" * 72
         empty = f"  BETA\n{div}\n>\n{div}\n? for shortcuts\n"
         self.assertFalse(hh.detect_draft("agy", empty))
 
@@ -149,6 +165,23 @@ class TestDraftDetection(unittest.TestCase):
             f"{div}\n? for shortcuts\n"
         )
         self.assertFalse(hh.detect_draft("agy", placeholder))
+
+        # Narrow pane truncating or wrapping Accept-edits / Plan / Auto mode hints.
+        accept_edits = f"  GAMMA\n{div}\n> Accept-edits mode: file edits auto-appr…\n{div}\n"
+        self.assertFalse(hh.detect_draft("agy", accept_edits))
+
+        wrapped_auto = f"  GAMMA\n{div}\n> Auto mode: edits & safe commands\nauto-approved (shift+tab to cycle)\n{div}\n"
+        self.assertFalse(hh.detect_draft("agy", wrapped_auto))
+
+        plan_mode = f"  GAMMA\n{div}\n> Plan mode: research & plan only (shift+tab to cycle)\n{div}\n"
+        self.assertFalse(hh.detect_draft("agy", plan_mode))
+
+        # Assistant output containing horizontal rules above an empty input box.
+        with_output_rules = (
+            f"{div}\n  some summary text\n{div}\n  more output\n"
+            f"{div}\n>\n{div}\nesc to cancel\n"
+        )
+        self.assertFalse(hh.detect_draft("agy", with_output_rules))
 
         with_draft = f"  BETA\n{div}\n> partial message\n{div}\n"
         self.assertTrue(hh.detect_draft("agy", with_draft))
@@ -301,6 +334,48 @@ class TestEvaluateTerminal(unittest.TestCase):
             self.assertFalse(res.eligible)
             self.assertTrue(any("transcript active" in r for r in res.reasons))
 
+    def test_stale_stub_argv_after_wake_refused(self):
+        t = make_term(
+            agent_state="idle",
+            fg_argv=["python3", "/path/hc_hibernate.py", "--session", "x", "stub", "--terminal", "t1"],
+        )
+        res = hh.evaluate_terminal(
+            t, [t], make_procs(), self.cfg, session_resolver=self.resolver, now_ms=self.now_ms, force=True
+        )
+        self.assertFalse(res.eligible)
+        self.assertIn("foreground argv refreshing after wake", res.reasons)
+
+    def test_unknown_claude_recovered_via_session_json(self):
+        t = make_term(agent_state=None, app=None, status_ms=1000)
+        idle_meta = {"sessionId": "s-old", "status": "idle", "statusUpdatedAt": self.now_ms - 60 * 60 * 1000}
+        res = hh.evaluate_terminal(
+            t,
+            [t],
+            make_procs(),
+            self.cfg,
+            screen_text="────────────────────────\n❯\xa0\n────────────────────────\n",
+            session_resolver=lambda *_a, **_kw: ("s-old", None),
+            claude_meta_reader=lambda *_a, **_kw: idle_meta,
+            now_ms=self.now_ms,
+        )
+        self.assertTrue(res.eligible, res.reasons)
+        self.assertEqual(res.state, "idle")
+        self.assertEqual(res.idle_minutes, 60.0)
+
+        # Must stay blocked if screen shows a permission dialog.
+        res_blk = hh.evaluate_terminal(
+            t,
+            [t],
+            make_procs(),
+            self.cfg,
+            screen_text="Do you want to proceed?\n  Yes, allow once\n",
+            session_resolver=lambda *_a, **_kw: ("s-old", None),
+            claude_meta_reader=lambda *_a, **_kw: idle_meta,
+            now_ms=self.now_ms,
+        )
+        self.assertFalse(res_blk.eligible)
+        self.assertIn("state=unknown", res_blk.reasons)
+
     def test_hc_env_strips_caller_identity(self):
         old = {k: os.environ.get(k) for k in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE")}
         try:
@@ -324,7 +399,7 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
     """Fast isolated-core integration test using fake_agent.py (never touches `default`)."""
 
     def setUp(self):
-        self.session = f"hibe2e-unit-{secrets.token_hex(4)}"
+        self.session = f"hib-u-{secrets.token_hex(3)}"
         assert self.session != "default", "Test harness must NEVER target default session!"
         self.client = hh.HcClient(session=self.session)
         self.tmpdir = tempfile.TemporaryDirectory(prefix="hibe2e-unit-")
@@ -345,8 +420,13 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
             args.extend(["--parent", parent])
         res = self.client.run(args)
         addr = json.loads(res.stdout)["address"]
-        time.sleep(0.4)
-        return addr
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            t = self.client.get(addr)
+            if hh.is_shell_foreground(t):
+                return addr
+            time.sleep(0.1)
+        raise AssertionError(f"shell did not appear on {addr}")
 
     def _wait_status(self, addr: str, states: tuple[str, ...], timeout: float = 10.0) -> dict:
         deadline = time.monotonic() + timeout
@@ -358,6 +438,19 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
             time.sleep(0.2)
         raise AssertionError(f"{addr} did not reach {states}; last={self.client.get(addr)}")
 
+    def _wait_agent_ready(self, addr: str, states: tuple[str, ...], timeout: float = 10.0) -> dict:
+        """Wait until OSC 7501 status AND hc's foreground poller both reflect the running fake agent."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            t = self.client.get(addr)
+            st = (t.get("status") or {}).get("state")
+            fg = t.get("foreground") or {}
+            fg_pid = fg.get("pid")
+            if st in states and fg_pid and fg_pid != t.get("pid") and not hh.is_stub_running(t):
+                return t
+            time.sleep(0.15)
+        raise AssertionError(f"{addr} agent did not settle to {states}; last={self.client.get(addr)}")
+
     def test_full_hibernate_wake_message_forget_and_guards(self):
         cfg = hh.Config(idle_minutes=0.0, quit_timeout_seconds=3.0)
 
@@ -368,9 +461,9 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
             f"--session-id fake-001 --state-dir {self.workdir} --flag-test keepme"
         )
         self.client.send(t1, cmd)
-        self._wait_status(t1, ("idle",))
+        self._wait_agent_ready(t1, ("idle",))
         self.client.send(t1, "first turn hello")
-        term = self._wait_status(t1, ("done",))
+        term = self._wait_agent_ready(t1, ("done",))
         orig_pid = term["foreground"]["pid"]
 
         # 2. Hibernate t1 -> PID exits, stub runs, hib.* labels set, OSC 7501 preserves `done`.
@@ -392,8 +485,7 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
         # 3. Wake with Enter -> same session resumed, earlier history present, labels cleared.
         ok, msg = hh.wake_terminal(self.client, t1)
         self.assertTrue(ok, msg)
-        self._wait_status(t1, ("idle",))
-        t1_woke = self.client.get(t1)
+        t1_woke = self._wait_agent_ready(t1, ("idle",))
         self.assertNotIn("hib.kind", t1_woke["labels"])
         screen = self.client.read(t1)
         self.assertIn("RESUMED session=fake-001 flag=keepme", screen)
@@ -403,7 +495,7 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
         ok, msg = hh.hibernate_terminal(self.client, cfg, t1)
         self.assertTrue(ok, msg)
         self.client.send(t1, "second turn wake msg", force=True)
-        self._wait_status(t1, ("done",))
+        self._wait_agent_ready(t1, ("done",))
         screen2 = self.client.read(t1)
         self.assertIn("ECHO:second turn wake msg", screen2)
         self.assertIn("first turn hello", screen2)
@@ -413,7 +505,9 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
         self.assertTrue(ok, msg)
         ok, msg = hh.forget_terminal(self.client, t1)
         self.assertTrue(ok, msg)
-        time.sleep(0.5)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not hh.is_shell_foreground(self.client.get(t1)):
+            time.sleep(0.1)
         t1_fg = self.client.get(t1)
         self.assertNotIn("hib.kind", t1_fg["labels"])
         self.assertTrue(hh.is_shell_foreground(t1_fg))
@@ -424,7 +518,7 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
             t_stubborn,
             f"{sys.executable} {self.fake_script} --session-id fake-fb --state-dir {self.workdir} --ignore-exit",
         )
-        t_st = self._wait_status(t_stubborn, ("idle",))
+        t_st = self._wait_agent_ready(t_stubborn, ("idle",))
         fb_pid = t_st["foreground"]["pid"]
         ok, msg = hh.hibernate_terminal(self.client, hh.Config(idle_minutes=0.0, quit_timeout_seconds=1.5), t_stubborn)
         self.assertTrue(ok, msg)
@@ -437,7 +531,7 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
             t_work,
             f"{sys.executable} {self.fake_script} --session-id w1 --state-dir {self.workdir} --mode working",
         )
-        self._wait_status(t_work, ("working",))
+        self._wait_agent_ready(t_work, ("working",))
         ok, msg = hh.hibernate_terminal(self.client, cfg, t_work)
         self.assertFalse(ok)
         self.assertIn("state=working", msg)
@@ -447,7 +541,7 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
             t_blk,
             f"{sys.executable} {self.fake_script} --session-id b1 --state-dir {self.workdir} --mode blocked",
         )
-        self._wait_status(t_blk, ("blocked",))
+        self._wait_agent_ready(t_blk, ("blocked",))
         ok, msg = hh.hibernate_terminal(self.client, cfg, t_blk)
         self.assertFalse(ok)
         self.assertIn("state=blocked", msg)
@@ -457,9 +551,11 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
             t_draft,
             f"{sys.executable} {self.fake_script} --session-id d1 --state-dir {self.workdir}",
         )
-        self._wait_status(t_draft, ("idle",))
+        self._wait_agent_ready(t_draft, ("idle",))
         self.client.keys(t_draft, "h", "e", "l", "l", "o")
-        time.sleep(0.3)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and "PROMPT> hello" not in self.client.read(t_draft):
+            time.sleep(0.1)
         ok, msg = hh.hibernate_terminal(self.client, cfg, t_draft)
         self.assertFalse(ok)
         self.assertIn("unsent draft", msg)
@@ -469,7 +565,7 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
             t_parent,
             f"{sys.executable} {self.fake_script} --session-id p1 --state-dir {self.workdir}",
         )
-        self._wait_status(t_parent, ("idle",))
+        self._wait_agent_ready(t_parent, ("idle",))
         _child = self._spawn_shell(parent=t_parent)
         ok, msg = hh.hibernate_terminal(self.client, cfg, t_parent)
         self.assertFalse(ok)

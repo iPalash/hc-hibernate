@@ -143,8 +143,8 @@ def wait_mcp_settle(client: hh.HcClient, addr: str, timeout: float = 25.0) -> No
 
 
 def run_e2e() -> int:
-    session = f"hibe2e-real-{secrets.token_hex(4)}"
-    assert session != "default" and session.startswith("hibe2e-real-")
+    session = f"hib-e-{secrets.token_hex(3)}"
+    assert session != "default" and session.startswith("hib-e-")
     client = hh.HcClient(session=session)
     workdir = Path(tempfile.mkdtemp(prefix="hibe2e-real-", dir="/tmp"))
     untrusted_dir = Path(tempfile.mkdtemp(prefix="hibe2e-untrusted-", dir="/tmp"))

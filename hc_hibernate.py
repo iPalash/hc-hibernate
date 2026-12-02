@@ -179,12 +179,21 @@ CODEX_VALUE_FLAGS = frozenset(
 # Placeholder hint phrases shown inside an empty input box by Claude / agy.
 EMPTY_PLACEHOLDER_PATTERNS = (
     re.compile(r'^Try\s+"', re.IGNORECASE),
-    re.compile(r"\(shift\+tab to cycle\)", re.IGNORECASE),
-    re.compile(r"^(Auto mode|Plan mode|Accept edits):", re.IGNORECASE),
-    re.compile(r"^(Ask anything|Type a message|Send a message|Message\b)", re.IGNORECASE),
+    re.compile(r"\(shift\+tab\s+to\s+cycle\)", re.IGNORECASE),
+    re.compile(r"^(Auto|Plan|Accept[- ]edits?|Default|Bypass(?:\s+permissions)?)\s+mode\s*:", re.IGNORECASE),
+    re.compile(r"^(Press\s+shift\+tab|Ask anything|Type a message|Send a message|Enter a message|Queue a\b|Message\b)", re.IGNORECASE),
+    re.compile(r"(↵\s*send|tab\s+to\s+accept)\s*$", re.IGNORECASE),
 )
 
-DIVIDER_RE = re.compile(r"^[\s─━═\-]{16,}$")
+# Screen cues that indicate Claude Code is sitting on a permission/trust/question dialog.
+CLAUDE_BLOCKED_SCREEN_PATTERNS = (
+    re.compile(r"Do you want to (proceed|allow|run|edit|create|delete)", re.IGNORECASE),
+    re.compile(r"Yes,\s*(allow|I trust|proceed)", re.IGNORECASE),
+    re.compile(r"Allow\s+(once|always|for this session)", re.IGNORECASE),
+    re.compile(r"Esc to cancel", re.IGNORECASE),
+)
+
+DIVIDER_RE = re.compile(r"^[─━═]{16,}$")
 
 
 @dataclasses.dataclass
@@ -341,16 +350,37 @@ def get_focused_terminal(session: str) -> str | None:
         out = res.stdout.strip()
         try:
             data = json.loads(out)
-            for key in ("focused", "focus"):
-                obj = data.get(key)
-                if isinstance(obj, dict) and obj.get("terminal"):
-                    return str(obj["terminal"])
-                if isinstance(obj, str) and re.fullmatch(r"t\d+", obj):
-                    return obj
         except json.JSONDecodeError:
-            m = re.search(r"focus(?:ed)?[^\n]*\b(t\d+)\b", out, re.IGNORECASE)
-            if m:
-                return m.group(1)
+            m = re.search(r"focus(?:ed)?[^\n]*\b(t[a-z0-9]+)\b", out, re.IGNORECASE)
+            return m.group(1) if m else None
+
+        # Resolve `focused_pane` via `herdr-app ls` to get the exact terminal address.
+        focused_pane = data.get("focused_pane")
+        if isinstance(focused_pane, str) and focused_pane:
+            ls_res = subprocess.run(
+                ["herdr-app", "ls"],
+                text=True,
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+            if ls_res.returncode == 0 and ls_res.stdout.strip():
+                try:
+                    ls_data = json.loads(ls_res.stdout)
+                    for sp in ls_data.get("spaces", []):
+                        for tb in sp.get("tabs", []):
+                            for tm in tb.get("terminals", []):
+                                if tm.get("pane") == focused_pane and tm.get("terminal"):
+                                    return str(tm["terminal"])
+                except json.JSONDecodeError:
+                    pass
+
+        for key in ("focused", "focus"):
+            obj = data.get(key)
+            if isinstance(obj, dict) and obj.get("terminal"):
+                return str(obj["terminal"])
+            if isinstance(obj, str) and re.fullmatch(r"t[a-z0-9]+", obj):
+                return obj
     except (OSError, subprocess.SubprocessError):
         return None
     return None
@@ -504,6 +534,28 @@ def is_shell_foreground(term: dict[str, Any]) -> bool:
     return name in SHELL_NAMES or exe in SHELL_NAMES
 
 
+def read_claude_session_meta(
+    fg_pid: int | None,
+    table: dict[int, ProcInfo],
+    home: Path | None = None,
+) -> dict[str, Any] | None:
+    """Read Claude Code's ~/.claude/sessions/<pid>.json for the foreground pid or its subtree."""
+    if not fg_pid:
+        return None
+    home_dir = home or Path.home()
+    candidate_pids = [fg_pid] + [c.pid for c in collect_descendants(fg_pid, table)]
+    for pid in candidate_pids:
+        sess_file = home_dir / ".claude" / "sessions" / f"{pid}.json"
+        if sess_file.is_file():
+            try:
+                data = json.loads(sess_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("sessionId"):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
+    return None
+
+
 def resolve_session_id(
     kind: str,
     fg_pid: int | None,
@@ -517,18 +569,11 @@ def resolve_session_id(
         return None, None
 
     if kind == "claude":
-        candidate_pids = [fg_pid] + [c.pid for c in collect_descendants(fg_pid, table)]
-        for pid in candidate_pids:
-            sess_file = home_dir / ".claude" / "sessions" / f"{pid}.json"
-            if sess_file.is_file():
-                try:
-                    data = json.loads(sess_file.read_text(encoding="utf-8"))
-                    sid = data.get("sessionId")
-                    if sid:
-                        transcript = _find_claude_transcript(home_dir, str(sid))
-                        return str(sid), transcript
-                except (OSError, json.JSONDecodeError):
-                    pass
+        meta = read_claude_session_meta(fg_pid, table, home=home_dir)
+        if meta and meta.get("sessionId"):
+            sid = str(meta["sessionId"])
+            transcript = _find_claude_transcript(home_dir, sid)
+            return sid, transcript
         return None, None
 
     if kind == "agy":
@@ -594,16 +639,27 @@ def detect_draft(kind: str | None, screen_text: str) -> bool:
     if not screen_text:
         return False
     lines = [ln.rstrip() for ln in screen_text.splitlines()]
-    # Find horizontal divider indices near the bottom of the screen (Claude & agy input box).
-    dividers = [i for i, ln in enumerate(lines) if DIVIDER_RE.match(ln)]
-    if len(dividers) >= 2 and 1 <= (dividers[-1] - dividers[-2]) <= 15:
-        box_lines = lines[dividers[-2] + 1 : dividers[-1]]
+    # Match only Unicode box-drawing rules near the bottom of the screen to avoid markdown `---` rules.
+    dividers = [i for i, ln in enumerate(lines) if DIVIDER_RE.match(ln.strip())]
+    expected_prefixes: tuple[str, ...] = ("❯",) if kind == "claude" else (">",) if kind == "agy" else ("❯", ">")
+
+    # Scan bottom-up for the input box bounded by two Unicode dividers near the bottom of the screen.
+    min_box_bottom = max(0, len(lines) - 16)
+    for k in range(len(dividers) - 1, 0, -1):
+        top, bot = dividers[k - 1], dividers[k]
+        if bot < min_box_bottom:
+            break
+        if not (1 <= (bot - top) <= 15):
+            continue
+        box_lines = [raw.replace("\xa0", " ").strip() for raw in lines[top + 1 : bot]]
+        non_empty = [b for b in box_lines if b]
+        if not non_empty:
+            return False
+        if not non_empty[0].startswith(expected_prefixes):
+            continue
         prompt_text_lines: list[str] = []
-        for raw in box_lines:
-            cleaned = raw.replace("\xa0", " ").strip()
-            if not cleaned:
-                continue
-            if cleaned.startswith(("❯", ">")):
+        for idx, cleaned in enumerate(non_empty):
+            if idx == 0 and cleaned.startswith(expected_prefixes):
                 after = cleaned[1:].strip()
                 if after:
                     prompt_text_lines.append(after)
@@ -626,6 +682,13 @@ def detect_draft(kind: str | None, screen_text: str) -> bool:
                 return bool(s[len("PROMPT>") :].strip())
             break
     return False
+
+
+def _screen_looks_blocked(screen_text: str | None) -> bool:
+    if not screen_text:
+        return False
+    tail = "\n".join(screen_text.splitlines()[-20:])
+    return any(pat.search(tail) for pat in CLAUDE_BLOCKED_SCREEN_PATTERNS)
 
 
 def sanitize_argv(kind: str, orig_argv: list[str]) -> list[str]:
@@ -791,6 +854,7 @@ def evaluate_terminal(
     focused_terminal: str | None = None,
     screen_text: str | None = None,
     session_resolver=resolve_session_id,
+    claude_meta_reader=read_claude_session_meta,
     now_ms: int | None = None,
     force: bool = False,
 ) -> EvalResult:
@@ -836,6 +900,23 @@ def evaluate_terminal(
     state = status.get("state") or ("finished" if term.get("state") != "live" else "unknown")
     rss_mb = tree_rss_mb(fg_pid, proc_table)
     status_ms = term.get("status_ms")
+
+    # Fallback for Claude panes whose OSC 7501 status cleared after an hc core restart:
+    # verify idle state + statusUpdatedAt directly from ~/.claude/sessions/<pid>.json.
+    if kind == "claude" and state == "unknown" and term.get("state") == "live" and fg_pid:
+        cmeta = claude_meta_reader(fg_pid, proc_table)
+        if cmeta:
+            cstatus = cmeta.get("status")
+            fg_proc = proc_table.get(fg_pid)
+            fg_busy = bool(fg_proc and fg_proc.cpu_pct >= config.busy_cpu_percent)
+            if cstatus == "idle" and not fg_busy and not _screen_looks_blocked(screen_text):
+                state = "idle"
+                updated = cmeta.get("statusUpdatedAt") or cmeta.get("updatedAt")
+                if isinstance(updated, (int, float)):
+                    status_ms = updated
+            elif cstatus in ("working", "busy", "running"):
+                state = "working"
+
     idle_mins = round(max(0.0, (now - status_ms) / 60000.0), 1) if isinstance(status_ms, (int, float)) else None
 
     if kind is None:
@@ -870,6 +951,9 @@ def evaluate_terminal(
         reasons.append("no foreground pid")
     elif term.get("pid") is None or term.get("pid") == fg_pid:
         reasons.append("no parent shell (direct process)")
+    elif is_stub_running(term):
+        # Labels are gone but hc's foreground poller has not refreshed argv after stub execvp yet.
+        reasons.append("foreground argv refreshing after wake")
 
     # Child terminals check
     live_children = [
