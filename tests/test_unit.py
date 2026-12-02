@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -185,6 +186,104 @@ class TestDraftDetection(unittest.TestCase):
 
         with_draft = f"  BETA\n{div}\n> partial message\n{div}\n"
         self.assertTrue(hh.detect_draft("agy", with_draft))
+
+
+class TestSessionTitles(unittest.TestCase):
+    def test_agy_title_from_sqlite_db(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            db = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+            db.parent.mkdir(parents=True)
+            con = sqlite3.connect(db)
+            con.execute(
+                "CREATE TABLE conversation_summaries "
+                "(conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', preview TEXT NOT NULL DEFAULT '')"
+            )
+            con.execute(
+                "CREATE TABLE conversations_fts (conversation_id TEXT, chunk_index INTEGER, title TEXT)"
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                ("conv-1", "Execute HC Hibernate Brief", "fallback preview"),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                ("conv-2", "", "Preview Only Title"),
+            )
+            con.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                ("conv-3", "", ""),
+            )
+            con.execute(
+                "INSERT INTO conversations_fts VALUES (?, ?, ?)",
+                ("conv-3", -1, "FTS Fallback Title"),
+            )
+            con.commit()
+            con.close()
+
+            self.assertEqual(hh.read_agy_conversation_title("conv-1", home=home), "Execute HC Hibernate Brief")
+            self.assertEqual(hh.read_agy_conversation_title("conv-2", home=home), "Preview Only Title")
+            self.assertEqual(hh.read_agy_conversation_title("conv-3", home=home), "FTS Fallback Title")
+            self.assertIsNone(hh.read_agy_conversation_title("conv-missing", home=home))
+            self.assertEqual(
+                hh.resolve_session_title("agy", "conv-1", None, "agy --dangerously-sk ~/w/mono", home=home),
+                "Execute HC Hibernate Brief",
+            )
+            self.assertEqual(
+                hh.resolve_session_title("agy", "conv-missing", None, "agy --dangerously-sk ~/w/mono", home=home),
+                "agy --dangerously-sk ~/w/mono",
+            )
+
+    def test_claude_title_priority_and_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            proj = home / ".claude" / "projects" / "-tmp-proj"
+            proj.mkdir(parents=True)
+
+            # custom-title wins over ai-title/summary/agent-name, and latest custom-title wins.
+            p1 = proj / "sess-1.jsonl"
+            p1.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "summary", "summary": "Old summary"}),
+                        json.dumps({"type": "ai-title", "aiTitle": "Auto AI Title"}),
+                        json.dumps({"type": "agent-name", "agentName": "agent-1"}),
+                        json.dumps({"type": "custom-title", "customTitle": "First Rename"}),
+                        json.dumps({"type": "custom-title", "customTitle": "Final Rename"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(hh.read_claude_session_title("sess-1", home=home), "Final Rename")
+
+            # ai-title wins over summary when no custom-title.
+            p2 = proj / "sess-2.jsonl"
+            p2.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "summary", "summary": "Summary title"}),
+                        json.dumps({"type": "ai-title", "aiTitle": "Dev.fast for team reviews"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(hh.read_claude_session_title("sess-2", home=home), "Dev.fast for team reviews")
+
+            # summary works when alone.
+            p3 = proj / "sess-3.jsonl"
+            p3.write_text(json.dumps({"type": "summary", "summary": "Compacted summary"}) + "\n", encoding="utf-8")
+            self.assertEqual(hh.read_claude_session_title("sess-3", home=home), "Compacted summary")
+
+            # No title records -> falls back to pane title (stripping any existing 💤 prefix).
+            p4 = proj / "sess-4.jsonl"
+            p4.write_text(json.dumps({"type": "user", "message": "hi"}) + "\n", encoding="utf-8")
+            self.assertIsNone(hh.read_claude_session_title("sess-4", home=home))
+            self.assertEqual(
+                hh.resolve_session_title("claude", "sess-4", p4, "💤 Pane Fallback", home=home),
+                "Pane Fallback",
+            )
 
 
 class TestProcessTreeAndGuards(unittest.TestCase):
@@ -480,6 +579,7 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
         t1_hib = self.client.get(t1)
         self.assertEqual(t1_hib["status"]["app"], "fake-agent")
         self.assertEqual(t1_hib["status"]["state"], "done")
+        self.assertEqual(t1_hib["title"], "💤 fake:fake-001")
         self.assertIn("hibernated", self.client.read(t1))
 
         # 3. Wake with Enter -> same session resumed, earlier history present, labels cleared.

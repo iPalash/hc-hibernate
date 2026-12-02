@@ -214,6 +214,8 @@ def run_e2e() -> int:
         assert a_hib["labels"].get("hib.session") == a_sid1
         assert (c_hib.get("status") or {}).get("app") == "claude-code", f"OSC 7501 app lost on {t_claude}: {c_hib.get('status')}"
         assert (a_hib.get("status") or {}).get("app") == "antigravity", f"OSC 7501 app lost on {t_agy}: {a_hib.get('status')}"
+        assert (c_hib.get("title") or "").startswith("💤 "), f"OSC title missing 💤 on {t_claude}: {c_hib.get('title')!r}"
+        assert (a_hib.get("title") or "").startswith("💤 "), f"OSC title missing 💤 on {t_agy}: {a_hib.get('title')!r}"
 
         procs_hib = hh.read_process_table()
         c_stub_rss = hh.tree_rss_mb(c_hib["foreground"]["pid"], procs_hib)
@@ -221,8 +223,8 @@ def run_e2e() -> int:
         assert c_stub_rss < c_rss1 * 0.25, f"Expected Claude RSS drop: {c_rss1} -> {c_stub_rss}"
         assert a_stub_rss < a_rss1 * 0.25, f"Expected agy RSS drop: {a_rss1} -> {a_stub_rss}"
 
-        print(f"  claude ({t_claude}): RSS {c_rss1:.1f} MB -> {c_stub_rss:.1f} MB | OSC7501={c_hib['status']}")
-        print(f"  agy    ({t_agy}): RSS {a_rss1:.1f} MB -> {a_stub_rss:.1f} MB | OSC7501={a_hib['status']}")
+        print(f"  claude ({t_claude}): RSS {c_rss1:.1f} MB -> {c_stub_rss:.1f} MB | OSC7501={c_hib['status']} | title={c_hib['title']!r}")
+        print(f"  agy    ({t_agy}): RSS {a_rss1:.1f} MB -> {a_stub_rss:.1f} MB | OSC7501={a_hib['status']} | title={a_hib['title']!r}")
         print(f"  claude stub screen: {client.read(t_claude).strip().splitlines()[0]}")
         print(f"  agy    stub screen: {client.read(t_agy).strip().splitlines()[0]}")
 

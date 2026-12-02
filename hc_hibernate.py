@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import termios
@@ -612,6 +613,125 @@ def _find_claude_transcript(home_dir: Path, session_id: str) -> Path | None:
     return None
 
 
+def _clean_title(raw: str | None, max_len: int = 100) -> str:
+    if not raw:
+        return ""
+    s = re.sub(r"\s+", " ", raw).strip()
+    # Avoid stacked 💤 prefixes if a pane is re-hibernated before the agent resets its OSC title.
+    while s.startswith("💤"):
+        s = s[1:].strip()
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def read_agy_conversation_title(conversation_id: str, home: Path | None = None) -> str | None:
+    """Read an agy conversation's real title from ~/.gemini/antigravity-cli/conversation_summaries.db."""
+    if not conversation_id:
+        return None
+    home_dir = home or Path.home()
+    db_path = home_dir / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    if not db_path.is_file():
+        return None
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        row = con.execute(
+            "SELECT title, preview FROM conversation_summaries WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if row:
+            cand = _clean_title(row[0]) or _clean_title(row[1])
+            if cand:
+                return cand
+        fts_row = con.execute(
+            "SELECT title FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1 AND title != '' LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        if fts_row:
+            cand = _clean_title(fts_row[0])
+            if cand:
+                return cand
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    return None
+
+
+def read_claude_session_title(
+    session_id: str,
+    transcript_path: Path | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """Read a Claude Code session's title (custom-title > ai-title > summary > agent-name) from its JSONL."""
+    if not session_id:
+        return None
+    home_dir = home or Path.home()
+    path = transcript_path or _find_claude_transcript(home_dir, session_id)
+    if not path or not path.is_file():
+        return None
+    custom_title = ""
+    ai_title = ""
+    summary = ""
+    agent_name = ""
+    markers = ('"custom-title"', '"ai-title"', '"summary"', '"agent-name"')
+    try:
+        with path.open(encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not any(m in line for m in markers):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                rec_type = obj.get("type")
+                if rec_type == "custom-title" and isinstance(obj.get("customTitle"), str):
+                    val = _clean_title(obj["customTitle"])
+                    if val:
+                        custom_title = val
+                elif rec_type == "ai-title" and isinstance(obj.get("aiTitle"), str):
+                    val = _clean_title(obj["aiTitle"])
+                    if val:
+                        ai_title = val
+                elif rec_type == "summary" and isinstance(obj.get("summary"), str):
+                    val = _clean_title(obj["summary"])
+                    if val:
+                        summary = val
+                elif rec_type == "agent-name" and isinstance(obj.get("agentName"), str):
+                    val = _clean_title(obj["agentName"])
+                    if val:
+                        agent_name = val
+    except OSError:
+        return None
+    return custom_title or ai_title or summary or agent_name or None
+
+
+def resolve_session_title(
+    kind: str | None,
+    session_id: str | None,
+    transcript_path: Path | None,
+    fallback_title: str,
+    home: Path | None = None,
+) -> str:
+    """Resolve the session's real title for agy/claude, falling back to the pane title when absent."""
+    if kind == "agy" and session_id:
+        found = read_agy_conversation_title(session_id, home=home)
+        if found:
+            return found
+    elif kind == "claude" and session_id:
+        found = read_claude_session_title(session_id, transcript_path=transcript_path, home=home)
+        if found:
+            return found
+    return _clean_title(fallback_title) or fallback_title
+
+
 def _lsof_find_pattern(pid: int, pattern: re.Pattern[str]) -> str | None:
     try:
         res = subprocess.run(
@@ -855,6 +975,7 @@ def evaluate_terminal(
     screen_text: str | None = None,
     session_resolver=resolve_session_id,
     claude_meta_reader=read_claude_session_meta,
+    title_resolver=resolve_session_title,
     now_ms: int | None = None,
     force: bool = False,
 ) -> EvalResult:
@@ -977,6 +1098,8 @@ def evaluate_terminal(
     session_id, transcript_path = session_resolver(kind, fg_pid, term, proc_table)
     if not session_id:
         reasons.append("no session id")
+    else:
+        title = title_resolver(kind, session_id, transcript_path, title)
 
     # Policy guards (overridable with --force)
     if not force:
@@ -1348,7 +1471,7 @@ def cmd_stub(args: argparse.Namespace) -> int:
     prev_state = labels.get("hib.state") or "idle"
     session_id = labels.get("hib.session") or args.session_id or ""
     cwd = labels.get("hib.cwd") or os.getcwd()
-    title = labels.get("hib.title") or args.terminal
+    title = _clean_title(labels.get("hib.title")) or args.terminal
     rss_mb = labels.get("hib.rss_mb") or "0"
     hib_at = labels.get("hib.at") or ""
     try:
