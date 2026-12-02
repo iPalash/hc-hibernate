@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+"""Unit tests and fast isolated-core integration tests for hc-hibernate."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import hc_hibernate as hh  # noqa: E402
+
+
+def make_term(
+    address: str = "t1",
+    *,
+    state: str = "live",
+    app: str | None = "claude-code",
+    agent_state: str | None = "idle",
+    pid: int = 100,
+    fg_pid: int | None = 200,
+    fg_argv: list[str] | None = None,
+    fg_name: str = "claude",
+    cwd: str = "/tmp/project",
+    parent: str | None = None,
+    labels: dict[str, str] | None = None,
+    status_ms: int | None = 1_000_000,
+    title: str = "My Session",
+    name: str | None = None,
+) -> dict:
+    t: dict = {
+        "address": address,
+        "state": state,
+        "pid": pid,
+        "cwd": cwd,
+        "parent": parent,
+        "labels": labels or {},
+        "status_ms": status_ms,
+        "title": title,
+        "name": name,
+        "keep": True,
+        "status": ({"app": app, "state": agent_state} if agent_state else None),
+        "foreground": (
+            {
+                "pid": fg_pid,
+                "name": fg_name,
+                "argv": fg_argv if fg_argv is not None else ["claude", "--model", "haiku"],
+                "cwd": cwd,
+            }
+            if fg_pid is not None
+            else None
+        ),
+    }
+    return t
+
+
+def make_procs(fg_pid: int = 200, extra: list[hh.ProcInfo] | None = None) -> dict[int, hh.ProcInfo]:
+    procs = {
+        fg_pid: hh.ProcInfo(pid=fg_pid, ppid=100, rss_kb=200 * 1024, cpu_pct=0.0, state="S+", comm="claude"),
+    }
+    for p in extra or []:
+        procs[p.pid] = p
+    return procs
+
+
+class TestArgvAndResume(unittest.TestCase):
+    def test_claude_sanitize_and_resume(self):
+        orig = [
+            "claude",
+            "--model",
+            "haiku",
+            "--resume",
+            "old-id",
+            "-c",
+            "--dangerously-skip-permissions",
+            "initial prompt text",
+        ]
+        san = hh.sanitize_argv("claude", orig)
+        self.assertEqual(san, ["claude", "--model", "haiku", "--dangerously-skip-permissions"])
+        self.assertEqual(
+            hh.build_resume_argv("claude", "new-id", san),
+            ["claude", "--resume", "new-id", "--model", "haiku", "--dangerously-skip-permissions"],
+        )
+        self.assertEqual(
+            hh.build_resume_argv("claude", "new-id", san, message="hello there"),
+            ["claude", "--resume", "new-id", "--model", "haiku", "--dangerously-skip-permissions", "--", "hello there"],
+        )
+
+    def test_agy_sanitize_and_resume(self):
+        orig = [
+            "agy",
+            "--dangerously-skip-permissions",
+            "--conversation=old-conv",
+            "-i",
+            "first msg",
+            "--effort",
+            "high",
+        ]
+        san = hh.sanitize_argv("agy", orig)
+        self.assertEqual(san, ["agy", "--dangerously-skip-permissions", "--effort", "high"])
+        self.assertEqual(
+            hh.build_resume_argv("agy", "abc-123", san),
+            ["agy", "--conversation=abc-123", "--dangerously-skip-permissions", "--effort", "high"],
+        )
+        self.assertEqual(
+            hh.build_resume_argv("agy", "abc-123", san, message="follow up"),
+            ["agy", "--conversation=abc-123", "--dangerously-skip-permissions", "--effort", "high", "-i", "follow up"],
+        )
+
+    def test_codex_sanitize_and_resume(self):
+        orig = ["codex", "resume", "old-id", "-m", "gpt-5", "old prompt"]
+        san = hh.sanitize_argv("codex", orig)
+        self.assertEqual(san, ["codex", "-m", "gpt-5"])
+        self.assertEqual(
+            hh.build_resume_argv("codex", "uuid-1", san, message="next"),
+            ["codex", "resume", "-m", "gpt-5", "uuid-1", "next"],
+        )
+
+
+class TestDraftDetection(unittest.TestCase):
+    def test_claude_empty_and_placeholder(self):
+        div = "─" * 80
+        empty_post_turn = f"⏺ ALPHA\n{div}\n❯\xa0\n{div}\n  status bar\n"
+        self.assertFalse(hh.detect_draft("claude", empty_post_turn))
+
+        placeholder = f"Welcome\n{div}\n❯\xa0Try \"refactor <filepath>\"\n{div}\n  status bar\n"
+        self.assertFalse(hh.detect_draft("claude", placeholder))
+
+        with_draft = f"⏺ ALPHA\n{div}\n❯\xa0fix the login bug\n{div}\n  status bar\n"
+        self.assertTrue(hh.detect_draft("claude", with_draft))
+
+    def test_agy_empty_placeholder_and_draft(self):
+        div = "─" * 80
+        empty = f"  BETA\n{div}\n>\n{div}\n? for shortcuts\n"
+        self.assertFalse(hh.detect_draft("agy", empty))
+
+        placeholder = (
+            f"  GAMMA\n{div}\n"
+            f"> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            f"{div}\n? for shortcuts\n"
+        )
+        self.assertFalse(hh.detect_draft("agy", placeholder))
+
+        with_draft = f"  BETA\n{div}\n> partial message\n{div}\n"
+        self.assertTrue(hh.detect_draft("agy", with_draft))
+
+
+class TestProcessTreeAndGuards(unittest.TestCase):
+    def test_idle_mcp_children_allowed_and_rss_summed(self):
+        procs = make_procs(
+            200,
+            [
+                hh.ProcInfo(201, 200, 30 * 1024, 0.0, "S+", "mcp-grafana"),
+                hh.ProcInfo(202, 200, 150 * 1024, 0.0, "S+", "npm exec @suthio/redash-mcp"),
+                hh.ProcInfo(203, 200, 2 * 1024, 0.0, "S+", "caffeinate"),
+            ],
+        )
+        self.assertEqual(hh.tree_rss_mb(200, procs), 382.0)
+        self.assertEqual(hh.find_busy_children(200, procs, 5.0), [])
+
+    def test_busy_cpu_and_shell_children_rejected(self):
+        procs = make_procs(
+            200,
+            [
+                hh.ProcInfo(201, 200, 50 * 1024, 24.5, "R+", "node"),
+            ],
+        )
+        self.assertTrue(hh.find_busy_children(200, procs, 5.0))
+
+        procs_shell = make_procs(
+            200,
+            [
+                hh.ProcInfo(201, 200, 5 * 1024, 0.0, "S+", "bash"),
+                hh.ProcInfo(202, 201, 20 * 1024, 0.0, "S+", "pytest"),
+            ],
+        )
+        self.assertTrue(hh.find_busy_children(200, procs_shell, 5.0))
+
+    def test_sh_wrapper_around_idle_mcp_allowed(self):
+        procs = make_procs(
+            200,
+            [
+                hh.ProcInfo(201, 200, 2 * 1024, 0.0, "S+", "sh"),
+                hh.ProcInfo(202, 201, 40 * 1024, 0.0, "S+", "node"),
+            ],
+        )
+        self.assertEqual(hh.find_busy_children(200, procs, 5.0), [])
+
+
+class TestEvaluateTerminal(unittest.TestCase):
+    def setUp(self):
+        self.cfg = hh.Config(idle_minutes=30.0, transcript_quiet_seconds=30.0)
+        self.now_ms = 1_000_000 + 45 * 60 * 1000  # 45 minutes idle
+        self.resolver = lambda *_a, **_kw: ("sess-1234", None)
+
+    def test_eligible_idle_and_done(self):
+        for st in ("idle", "done"):
+            t = make_term(agent_state=st)
+            res = hh.evaluate_terminal(
+                t, [t], make_procs(), self.cfg, session_resolver=self.resolver, now_ms=self.now_ms
+            )
+            self.assertTrue(res.eligible, f"{st} should be eligible: {res.reasons}")
+            self.assertEqual(res.idle_minutes, 45.0)
+            self.assertEqual(res.rss_mb, 200.0)
+
+    def test_working_and_blocked_refused_even_with_force(self):
+        for st in ("working", "blocked"):
+            t = make_term(agent_state=st)
+            res = hh.evaluate_terminal(
+                t, [t], make_procs(), self.cfg, session_resolver=self.resolver, now_ms=self.now_ms, force=True
+            )
+            self.assertFalse(res.eligible)
+            self.assertIn(f"state={st}", res.reasons)
+
+    def test_idle_below_threshold_and_force_override(self):
+        t = make_term(status_ms=self.now_ms - 5 * 60 * 1000)
+        res = hh.evaluate_terminal(
+            t, [t], make_procs(), self.cfg, session_resolver=self.resolver, now_ms=self.now_ms
+        )
+        self.assertFalse(res.eligible)
+        self.assertTrue(any("idle 5.0m < 30m" in r for r in res.reasons))
+
+        forced = hh.evaluate_terminal(
+            t, [t], make_procs(), self.cfg, session_resolver=self.resolver, now_ms=self.now_ms, force=True
+        )
+        self.assertTrue(forced.eligible)
+
+    def test_focused_and_never_list_guards(self):
+        t = make_term(address="t7", name="boss", cwd="/work/critical/sub")
+        res = hh.evaluate_terminal(
+            t,
+            [t],
+            make_procs(),
+            self.cfg,
+            focused_terminal="t7",
+            session_resolver=self.resolver,
+            now_ms=self.now_ms,
+        )
+        self.assertFalse(res.eligible)
+        self.assertIn("focused pane", res.reasons)
+
+        cfg2 = hh.Config(idle_minutes=0, never_cwds=["/work/critical"])
+        res2 = hh.evaluate_terminal(
+            t, [t], make_procs(), cfg2, session_resolver=self.resolver, now_ms=self.now_ms
+        )
+        self.assertFalse(res2.eligible)
+        self.assertIn("on never list", res2.reasons)
+
+        t_lbl = make_term(labels={"hib.never": "true"})
+        res3 = hh.evaluate_terminal(
+            t_lbl, [t_lbl], make_procs(), hh.Config(idle_minutes=0), session_resolver=self.resolver, now_ms=self.now_ms
+        )
+        self.assertFalse(res3.eligible)
+        self.assertIn("on never list", res3.reasons)
+
+    def test_child_terminal_guard(self):
+        parent = make_term(address="t1")
+        child = make_term(address="t2", parent="t1", fg_pid=300)
+        res = hh.evaluate_terminal(
+            parent,
+            [parent, child],
+            make_procs(),
+            self.cfg,
+            session_resolver=self.resolver,
+            now_ms=self.now_ms,
+        )
+        self.assertFalse(res.eligible)
+        self.assertTrue(any("has child terminals" in r for r in res.reasons))
+
+    def test_direct_process_without_parent_shell_refused(self):
+        t = make_term(pid=200, fg_pid=200)
+        res = hh.evaluate_terminal(
+            t, [t], make_procs(200), self.cfg, session_resolver=self.resolver, now_ms=self.now_ms, force=True
+        )
+        self.assertFalse(res.eligible)
+        self.assertIn("no parent shell (direct process)", res.reasons)
+
+    def test_transcript_quiet_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            tr = Path(td) / "sess.jsonl"
+            tr.write_text("{}\n", encoding="utf-8")
+            now_ms = int(time.time() * 1000) + 5_000  # modified 5s ago
+            t = make_term(status_ms=now_ms - 40 * 60 * 1000)
+            res = hh.evaluate_terminal(
+                t,
+                [t],
+                make_procs(),
+                self.cfg,
+                session_resolver=lambda *_a, **_kw: ("sess-1", tr),
+                now_ms=now_ms,
+            )
+            self.assertFalse(res.eligible)
+            self.assertTrue(any("transcript active" in r for r in res.reasons))
+
+    def test_hc_env_strips_caller_identity(self):
+        old = {k: os.environ.get(k) for k in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE")}
+        try:
+            os.environ["HC_TERMINAL_ID"] = "t99"
+            os.environ["HC_TERMINAL_SOCKET"] = "/tmp/sock"
+            os.environ["HC_SCOPE"] = "abc"
+            env = hh.hc_env("hibe2e-test")
+            self.assertNotIn("HC_TERMINAL_ID", env)
+            self.assertNotIn("HC_TERMINAL_SOCKET", env)
+            self.assertNotIn("HC_SCOPE", env)
+            self.assertEqual(env["HC_SESSION"], "hibe2e-test")
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
+    """Fast isolated-core integration test using fake_agent.py (never touches `default`)."""
+
+    def setUp(self):
+        self.session = f"hibe2e-unit-{secrets.token_hex(4)}"
+        assert self.session != "default", "Test harness must NEVER target default session!"
+        self.client = hh.HcClient(session=self.session)
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="hibe2e-unit-")
+        self.workdir = Path(self.tmpdir.name)
+        self.fake_script = str(ROOT / "tests" / "fake_agent.py")
+
+    def tearDown(self):
+        try:
+            self.client.run(["server", "stop"], check=False, timeout=10.0)
+        finally:
+            state_dir = Path.home() / ".local" / "state" / "herdr-core" / self.session
+            shutil.rmtree(state_dir, ignore_errors=True)
+            self.tmpdir.cleanup()
+
+    def _spawn_shell(self, parent: str | None = None) -> str:
+        args = ["run", "--bg", "--keep", "--cwd", str(self.workdir), "--json"]
+        if parent:
+            args.extend(["--parent", parent])
+        res = self.client.run(args)
+        addr = json.loads(res.stdout)["address"]
+        time.sleep(0.4)
+        return addr
+
+    def _wait_status(self, addr: str, states: tuple[str, ...], timeout: float = 10.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            t = self.client.get(addr)
+            st = (t.get("status") or {}).get("state")
+            if st in states:
+                return t
+            time.sleep(0.2)
+        raise AssertionError(f"{addr} did not reach {states}; last={self.client.get(addr)}")
+
+    def test_full_hibernate_wake_message_forget_and_guards(self):
+        cfg = hh.Config(idle_minutes=0.0, quit_timeout_seconds=3.0)
+
+        # 1. Start fake agent in a shell pane, do one turn so state becomes `done`.
+        t1 = self._spawn_shell()
+        cmd = (
+            f"{sys.executable} {self.fake_script} "
+            f"--session-id fake-001 --state-dir {self.workdir} --flag-test keepme"
+        )
+        self.client.send(t1, cmd)
+        self._wait_status(t1, ("idle",))
+        self.client.send(t1, "first turn hello")
+        term = self._wait_status(t1, ("done",))
+        orig_pid = term["foreground"]["pid"]
+
+        # 2. Hibernate t1 -> PID exits, stub runs, hib.* labels set, OSC 7501 preserves `done`.
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t1)
+        self.assertTrue(ok, msg)
+        self.assertFalse(hh.pid_alive(orig_pid))
+        t1_hib = self.client.get(t1)
+        self.assertEqual(t1_hib["labels"]["hib.kind"], "fake")
+        self.assertEqual(t1_hib["labels"]["hib.session"], "fake-001")
+        self.assertEqual(t1_hib["labels"]["hib.state"], "done")
+        self.assertTrue(hh.is_stub_running(t1_hib))
+        # Verify OSC 7501 kept `done` and `fake-agent` in hc!
+        self._wait_status(t1, ("done",))
+        t1_hib = self.client.get(t1)
+        self.assertEqual(t1_hib["status"]["app"], "fake-agent")
+        self.assertEqual(t1_hib["status"]["state"], "done")
+        self.assertIn("hibernated", self.client.read(t1))
+
+        # 3. Wake with Enter -> same session resumed, earlier history present, labels cleared.
+        ok, msg = hh.wake_terminal(self.client, t1)
+        self.assertTrue(ok, msg)
+        self._wait_status(t1, ("idle",))
+        t1_woke = self.client.get(t1)
+        self.assertNotIn("hib.kind", t1_woke["labels"])
+        screen = self.client.read(t1)
+        self.assertIn("RESUMED session=fake-001 flag=keepme", screen)
+        self.assertIn("first turn hello", screen)
+
+        # 4. Hibernate again, then wake by typed message -> message arrives as next prompt!
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t1)
+        self.assertTrue(ok, msg)
+        self.client.send(t1, "second turn wake msg", force=True)
+        self._wait_status(t1, ("done",))
+        screen2 = self.client.read(t1)
+        self.assertIn("ECHO:second turn wake msg", screen2)
+        self.assertIn("first turn hello", screen2)
+
+        # 5. Hibernate again, then `forget` -> labels gone, back at shell!
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t1)
+        self.assertTrue(ok, msg)
+        ok, msg = hh.forget_terminal(self.client, t1)
+        self.assertTrue(ok, msg)
+        time.sleep(0.5)
+        t1_fg = self.client.get(t1)
+        self.assertNotIn("hib.kind", t1_fg["labels"])
+        self.assertTrue(hh.is_shell_foreground(t1_fg))
+
+        # 6. SIGTERM fallback when agent ignores /exit.
+        t_stubborn = self._spawn_shell()
+        self.client.send(
+            t_stubborn,
+            f"{sys.executable} {self.fake_script} --session-id fake-fb --state-dir {self.workdir} --ignore-exit",
+        )
+        t_st = self._wait_status(t_stubborn, ("idle",))
+        fb_pid = t_st["foreground"]["pid"]
+        ok, msg = hh.hibernate_terminal(self.client, hh.Config(idle_minutes=0.0, quit_timeout_seconds=1.5), t_stubborn)
+        self.assertTrue(ok, msg)
+        self.assertFalse(hh.pid_alive(fb_pid))
+        self.assertTrue(hh.is_stub_running(self.client.get(t_stubborn)))
+
+        # 7. Guards in isolated core: working, blocked, draft, child terminal.
+        t_work = self._spawn_shell()
+        self.client.send(
+            t_work,
+            f"{sys.executable} {self.fake_script} --session-id w1 --state-dir {self.workdir} --mode working",
+        )
+        self._wait_status(t_work, ("working",))
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t_work)
+        self.assertFalse(ok)
+        self.assertIn("state=working", msg)
+
+        t_blk = self._spawn_shell()
+        self.client.send(
+            t_blk,
+            f"{sys.executable} {self.fake_script} --session-id b1 --state-dir {self.workdir} --mode blocked",
+        )
+        self._wait_status(t_blk, ("blocked",))
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t_blk)
+        self.assertFalse(ok)
+        self.assertIn("state=blocked", msg)
+
+        t_draft = self._spawn_shell()
+        self.client.send(
+            t_draft,
+            f"{sys.executable} {self.fake_script} --session-id d1 --state-dir {self.workdir}",
+        )
+        self._wait_status(t_draft, ("idle",))
+        self.client.keys(t_draft, "h", "e", "l", "l", "o")
+        time.sleep(0.3)
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t_draft)
+        self.assertFalse(ok)
+        self.assertIn("unsent draft", msg)
+
+        t_parent = self._spawn_shell()
+        self.client.send(
+            t_parent,
+            f"{sys.executable} {self.fake_script} --session-id p1 --state-dir {self.workdir}",
+        )
+        self._wait_status(t_parent, ("idle",))
+        _child = self._spawn_shell(parent=t_parent)
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t_parent)
+        self.assertFalse(ok)
+        self.assertIn("has child terminals", msg)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

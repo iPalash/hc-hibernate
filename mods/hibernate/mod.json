@@ -1,0 +1,31 @@
+{
+  "place": "bottom",
+  "size": 28,
+  "title": "Hibernate",
+  "palette": [
+    {
+      "title": "Hibernate focused pane",
+      "command": "hibernate.hibernate_focused",
+      "group": "Hibernate",
+      "words": "sleep ram agent pause"
+    },
+    {
+      "title": "Wake focused hibernated pane",
+      "command": "hibernate.wake_focused",
+      "group": "Hibernate",
+      "words": "resume agent"
+    },
+    {
+      "title": "Wake all hibernated panes",
+      "command": "hibernate.wake_all",
+      "group": "Hibernate",
+      "words": "resume all agents"
+    },
+    {
+      "title": "Hibernate idle agents (scan)",
+      "command": "hibernate.scan_apply",
+      "group": "Hibernate",
+      "words": "sleep idle ram scan"
+    }
+  ]
+}

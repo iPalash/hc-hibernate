@@ -1,0 +1,1517 @@
+#!/usr/bin/env python3
+"""hc-hibernate: hibernate idle coding-agent terminals in herdr-core (hc) and resume on demand."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+
+HIB_KEYS = (
+    "hib.kind",
+    "hib.app",
+    "hib.state",
+    "hib.session",
+    "hib.argv",
+    "hib.cwd",
+    "hib.title",
+    "hib.rss_mb",
+    "hib.at",
+)
+
+SHELL_NAMES = frozenset({"sh", "bash", "zsh", "fish", "nu", "dash", "ksh", "tcsh", "csh"})
+
+# Child commands that indicate active user work (background shells, builds, servers, VCS/net ops).
+BUSY_CHILD_NAMES = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "nu",
+        "make",
+        "cmake",
+        "ninja",
+        "cargo",
+        "rustc",
+        "go",
+        "pytest",
+        "jest",
+        "vitest",
+        "mocha",
+        "webpack",
+        "vite",
+        "esbuild",
+        "tsc",
+        "next",
+        "docker",
+        "kubectl",
+        "helm",
+        "tilt",
+        "ssh",
+        "scp",
+        "rsync",
+        "curl",
+        "wget",
+        "git",
+        "gh",
+        "terraform",
+        "tofu",
+        "ansible",
+    }
+)
+
+# Benign MCP / idle helper processes commonly spawned as children of coding agents.
+BENIGN_HELPER_TOKENS = (
+    "mcp",
+    "caffeinate",
+    "cua-driver",
+    "uv",
+    "uvx",
+    "npm exec",
+    "npx",
+    "node",
+    "python",
+    "deno",
+    "bun",
+    "language-server",
+    "lsp",
+)
+
+CLAUDE_VALUE_FLAGS = frozenset(
+    {
+        "--add-dir",
+        "--agent",
+        "--agents",
+        "--allowedTools",
+        "--allowed-tools",
+        "--append-system-prompt",
+        "--append-system-prompt-file",
+        "--autocompact",
+        "--betas",
+        "--debug",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--effort",
+        "--fallback-model",
+        "--file",
+        "--from-pr",
+        "--input-format",
+        "--json-schema",
+        "--max-budget-usd",
+        "--max-turns",
+        "--mcp-config",
+        "--model",
+        "-n",
+        "--name",
+        "--output-format",
+        "--permission-mode",
+        "--permission-prompt-tool",
+        "--permission-prompts",
+        "--plugin-dir",
+        "--prompt-suggestions",
+        "--settings",
+        "--setting-sources",
+        "--system-prompt",
+        "--system-prompt-file",
+        "--system-prompt-snapshot",
+        "--teleport",
+        "--tools",
+    }
+)
+
+CLAUDE_DROP_VALUE_FLAGS = frozenset({"-r", "--resume", "--session-id", "-p", "--print"})
+CLAUDE_DROP_BOOL_FLAGS = frozenset({"-c", "--continue"})
+
+AGY_VALUE_FLAGS = frozenset(
+    {
+        "--add-dir",
+        "--agent",
+        "--effort",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "--model",
+        "--output-format",
+        "--print-timeout",
+        "--project",
+        "--settings",
+    }
+)
+AGY_DROP_VALUE_FLAGS = frozenset(
+    {"-r", "--resume", "--conversation", "-i", "--prompt-interactive", "-p", "--print", "--prompt"}
+)
+AGY_DROP_BOOL_FLAGS = frozenset({"-c", "--continue"})
+
+CODEX_VALUE_FLAGS = frozenset(
+    {
+        "-c",
+        "--config",
+        "-m",
+        "--model",
+        "-p",
+        "--profile",
+        "-s",
+        "--sandbox",
+        "-a",
+        "--ask-for-approval",
+        "-C",
+        "--cd",
+        "--add-dir",
+        "--enable",
+        "--disable",
+    }
+)
+
+# Placeholder hint phrases shown inside an empty input box by Claude / agy.
+EMPTY_PLACEHOLDER_PATTERNS = (
+    re.compile(r'^Try\s+"', re.IGNORECASE),
+    re.compile(r"\(shift\+tab to cycle\)", re.IGNORECASE),
+    re.compile(r"^(Auto mode|Plan mode|Accept edits):", re.IGNORECASE),
+    re.compile(r"^(Ask anything|Type a message|Send a message|Message\b)", re.IGNORECASE),
+)
+
+DIVIDER_RE = re.compile(r"^[\s─━═\-]{16,}$")
+
+
+@dataclasses.dataclass
+class Config:
+    idle_minutes: float = 30.0
+    transcript_quiet_seconds: float = 30.0
+    busy_cpu_percent: float = 5.0
+    quit_timeout_seconds: float = 12.0
+    never_addresses: list[str] = dataclasses.field(default_factory=list)
+    never_names: list[str] = dataclasses.field(default_factory=list)
+    never_cwds: list[str] = dataclasses.field(default_factory=list)
+    never_labels: dict[str, str] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class ProcInfo:
+    pid: int
+    ppid: int
+    rss_kb: int
+    cpu_pct: float
+    state: str
+    comm: str
+
+
+@dataclasses.dataclass
+class EvalResult:
+    address: str
+    kind: str | None
+    app: str | None
+    state: str
+    hibernated: bool
+    needs_rearm: bool
+    eligible: bool
+    reasons: list[str]
+    idle_minutes: float | None
+    rss_mb: float
+    session_id: str | None
+    title: str
+    cwd: str
+    fg_pid: int | None
+    fg_argv: list[str]
+    labels: dict[str, str]
+
+
+def default_config_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "hc-hibernate" / "config.toml"
+
+
+def load_config(path: Path | None = None, idle_minutes_override: float | None = None) -> Config:
+    cfg = Config()
+    p = path or default_config_path()
+    if p.is_file():
+        with p.open("rb") as fh:
+            raw = tomllib.load(fh)
+        if "idle_minutes" in raw:
+            cfg.idle_minutes = float(raw["idle_minutes"])
+        if "transcript_quiet_seconds" in raw:
+            cfg.transcript_quiet_seconds = float(raw["transcript_quiet_seconds"])
+        if "busy_cpu_percent" in raw:
+            cfg.busy_cpu_percent = float(raw["busy_cpu_percent"])
+        if "quit_timeout_seconds" in raw:
+            cfg.quit_timeout_seconds = float(raw["quit_timeout_seconds"])
+        cfg.never_addresses = [str(x) for x in raw.get("never_addresses", [])]
+        cfg.never_names = [str(x) for x in raw.get("never_names", [])]
+        cfg.never_cwds = [os.path.expanduser(str(x)) for x in raw.get("never_cwds", [])]
+        if isinstance(raw.get("never_labels"), dict):
+            cfg.never_labels = {str(k): str(v) for k, v in raw["never_labels"].items()}
+    if idle_minutes_override is not None:
+        cfg.idle_minutes = float(idle_minutes_override)
+    return cfg
+
+
+def hc_env(session: str) -> dict[str, str]:
+    """Build subprocess env for `hc`, stripping caller identity so `hc send` never adds <hc> tags."""
+    env = os.environ.copy()
+    for key in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE"):
+        env.pop(key, None)
+    env["HC_SESSION"] = session
+    return env
+
+
+class HcClient:
+    """Thin wrapper around the `hc` CLI targeting one explicit session."""
+
+    def __init__(self, session: str = "default", hc_bin: str = "hc"):
+        self.session = session
+        self.hc_bin = hc_bin
+
+    def run(self, args: list[str], check: bool = True, timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [self.hc_bin, *args],
+            env=hc_env(self.session),
+            text=True,
+            capture_output=True,
+            check=check,
+            timeout=timeout,
+        )
+
+    def ls(self, include_all: bool = False) -> list[dict[str, Any]]:
+        args = ["ls", "--json"]
+        if include_all:
+            args.append("--all")
+        res = self.run(args)
+        data = json.loads(res.stdout or "{}")
+        return list(data.get("terminals", []))
+
+    def get(self, address: str) -> dict[str, Any]:
+        res = self.run(["get", address, "--json"])
+        return json.loads(res.stdout)
+
+    def read(self, address: str, lines: int = 0) -> str:
+        res = self.run(["read", "--lines", str(lines), address], check=False)
+        return res.stdout if res.returncode == 0 else ""
+
+    def label(self, address: str, kv: dict[str, str]) -> None:
+        pairs = [f"{k}={v}" for k, v in kv.items()]
+        if not pairs:
+            return
+        self.run(["label", address, *pairs])
+
+    def clear_hib_labels(self, address: str) -> None:
+        self.label(address, {k: "" for k in HIB_KEYS})
+
+    def send(self, address: str, text: str, force: bool = False) -> subprocess.CompletedProcess[str]:
+        args = ["send"]
+        if force:
+            args.append("--force")
+        args.extend([address, text])
+        return self.run(args, check=False)
+
+    def keys(self, address: str, *key_names: str) -> subprocess.CompletedProcess[str]:
+        return self.run(["keys", address, *key_names], check=False)
+
+
+def get_focused_terminal(session: str) -> str | None:
+    """Best-effort detection of the focused terminal in herdr-app (read-only)."""
+    override = os.environ.get("HC_HIBERNATE_FOCUSED")
+    if override is not None:
+        return override.strip() or None
+    if session != "default":
+        return None
+    try:
+        res = subprocess.run(
+            ["herdr-app", "status"],
+            text=True,
+            capture_output=True,
+            timeout=3.0,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        out = res.stdout.strip()
+        try:
+            data = json.loads(out)
+            for key in ("focused", "focus"):
+                obj = data.get(key)
+                if isinstance(obj, dict) and obj.get("terminal"):
+                    return str(obj["terminal"])
+                if isinstance(obj, str) and re.fullmatch(r"t\d+", obj):
+                    return obj
+        except json.JSONDecodeError:
+            m = re.search(r"focus(?:ed)?[^\n]*\b(t\d+)\b", out, re.IGNORECASE)
+            if m:
+                return m.group(1)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def read_process_table() -> dict[int, ProcInfo]:
+    """Read process tree metadata without exposing full command lines or environment variables."""
+    res = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,rss=,pcpu=,state=,comm="],
+        text=True,
+        capture_output=True,
+        timeout=5.0,
+        check=False,
+    )
+    table: dict[int, ProcInfo] = {}
+    if res.returncode != 0:
+        return table
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 5)
+        if len(parts) < 6:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            rss_kb = int(parts[2])
+            cpu_pct = float(parts[3])
+        except ValueError:
+            continue
+        table[pid] = ProcInfo(
+            pid=pid,
+            ppid=ppid,
+            rss_kb=rss_kb,
+            cpu_pct=cpu_pct,
+            state=parts[4],
+            comm=parts[5].strip(),
+        )
+    return table
+
+
+def process_lstart(pid: int) -> str | None:
+    """Return the OS start timestamp for a PID to guard against PID reuse before signaling."""
+    res = subprocess.run(
+        ["ps", "-o", "lstart=", "-p", str(pid)],
+        text=True,
+        capture_output=True,
+        timeout=3.0,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    val = res.stdout.strip()
+    return val or None
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def collect_descendants(root_pid: int, table: dict[int, ProcInfo]) -> list[ProcInfo]:
+    children_map: dict[int, list[int]] = {}
+    for info in table.values():
+        children_map.setdefault(info.ppid, []).append(info.pid)
+    result: list[ProcInfo] = []
+    stack = list(children_map.get(root_pid, []))
+    seen: set[int] = {root_pid}
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        if p in table:
+            result.append(table[p])
+        stack.extend(children_map.get(p, []))
+    return result
+
+
+def tree_rss_mb(root_pid: int | None, table: dict[int, ProcInfo]) -> float:
+    if not root_pid or root_pid not in table:
+        return 0.0
+    total_kb = table[root_pid].rss_kb + sum(c.rss_kb for c in collect_descendants(root_pid, table))
+    return round(total_kb / 1024.0, 1)
+
+
+def find_busy_children(
+    root_pid: int | None,
+    table: dict[int, ProcInfo],
+    busy_cpu_percent: float = 5.0,
+) -> list[str]:
+    """Identify busy or background-shell children beyond idle MCP/helper servers."""
+    if not root_pid or root_pid not in table:
+        return []
+    busy: list[str] = []
+    for child in collect_descendants(root_pid, table):
+        base = os.path.basename(child.comm.split()[0]) if child.comm else ""
+        low = child.comm.lower()
+        if child.cpu_pct >= busy_cpu_percent:
+            busy.append(f"{base or child.pid}({child.cpu_pct:.1f}% cpu)")
+            continue
+        if base in BUSY_CHILD_NAMES:
+            # Allow a quiet `sh -c ...` wrapper only if all its own children are benign idle helpers.
+            sub = collect_descendants(child.pid, table)
+            if base in SHELL_NAMES and sub and all(
+                any(tok in s.comm.lower() for tok in BENIGN_HELPER_TOKENS) and s.cpu_pct < busy_cpu_percent
+                for s in sub
+            ):
+                continue
+            busy.append(f"child:{base}(pid={child.pid})")
+        elif not any(tok in low for tok in BENIGN_HELPER_TOKENS) and child.state.startswith("R"):
+            busy.append(f"running:{base or child.pid}")
+    return busy
+
+
+def detect_agent_kind(term: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return (kind, app) for a terminal if it runs a supported coding agent."""
+    status = term.get("status") or {}
+    app = status.get("app")
+    fg = term.get("foreground") or {}
+    fg_argv = fg.get("argv") or []
+    fg_name = (fg.get("name") or "").lower()
+    exe = os.path.basename(fg_argv[0]).lower() if fg_argv else ""
+
+    if app == "claude-code" or exe == "claude":
+        return "claude", app or "claude-code"
+    if app == "antigravity" or exe == "agy" or fg_name == "agy":
+        return "agy", app or "antigravity"
+    if app == "codex" or exe == "codex" or fg_name == "codex":
+        return "codex", app or "codex"
+    if app == "fake-agent":
+        return "fake", app
+    return None, app
+
+
+def is_stub_running(term: dict[str, Any]) -> bool:
+    fg = term.get("foreground") or {}
+    argv = fg.get("argv") or []
+    joined = " ".join(argv)
+    return ("hc_hibernate.py" in joined or "hc-hibernate" in joined) and " stub" in joined
+
+
+def is_shell_foreground(term: dict[str, Any]) -> bool:
+    fg = term.get("foreground") or {}
+    name = os.path.basename(fg.get("name") or "").lstrip("-").lower()
+    argv = fg.get("argv") or []
+    exe = os.path.basename(argv[0]).lstrip("-").lower() if argv else ""
+    return name in SHELL_NAMES or exe in SHELL_NAMES
+
+
+def resolve_session_id(
+    kind: str,
+    fg_pid: int | None,
+    term: dict[str, Any],
+    table: dict[int, ProcInfo],
+    home: Path | None = None,
+) -> tuple[str | None, Path | None]:
+    """Return (session_id, optional_transcript_path) for the live agent process."""
+    home_dir = home or Path.home()
+    if not fg_pid:
+        return None, None
+
+    if kind == "claude":
+        candidate_pids = [fg_pid] + [c.pid for c in collect_descendants(fg_pid, table)]
+        for pid in candidate_pids:
+            sess_file = home_dir / ".claude" / "sessions" / f"{pid}.json"
+            if sess_file.is_file():
+                try:
+                    data = json.loads(sess_file.read_text(encoding="utf-8"))
+                    sid = data.get("sessionId")
+                    if sid:
+                        transcript = _find_claude_transcript(home_dir, str(sid))
+                        return str(sid), transcript
+                except (OSError, json.JSONDecodeError):
+                    pass
+        return None, None
+
+    if kind == "agy":
+        sid = _lsof_find_pattern(fg_pid, re.compile(r"/\.gemini/antigravity-cli/presence/([^/]+)\.lock$"))
+        if sid:
+            transcript = home_dir / ".gemini" / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            return sid, transcript if transcript.is_file() else None
+        return None, None
+
+    if kind == "codex":
+        sid = _lsof_find_pattern(
+            fg_pid,
+            re.compile(r"/\.codex/sessions/.+?-([0-9a-fA-F-]{36})\.jsonl$"),
+        )
+        return sid, None
+
+    if kind == "fake":
+        fg_argv = (term.get("foreground") or {}).get("argv") or []
+        for idx, tok in enumerate(fg_argv):
+            if tok == "--session-id" and idx + 1 < len(fg_argv):
+                return fg_argv[idx + 1], None
+            if tok.startswith("--session-id="):
+                return tok.split("=", 1)[1], None
+        return None, None
+
+    return None, None
+
+
+def _find_claude_transcript(home_dir: Path, session_id: str) -> Path | None:
+    projects = home_dir / ".claude" / "projects"
+    if not projects.is_dir():
+        return None
+    for match in projects.glob(f"*/{session_id}.jsonl"):
+        if match.is_file():
+            return match
+    return None
+
+
+def _lsof_find_pattern(pid: int, pattern: re.Pattern[str]) -> str | None:
+    try:
+        res = subprocess.run(
+            ["lsof", "-Fn", "-p", str(pid)],
+            text=True,
+            capture_output=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    for line in res.stdout.splitlines():
+        if not line.startswith("n"):
+            continue
+        m = pattern.search(line[1:])
+        if m:
+            return m.group(1)
+    return None
+
+
+def detect_draft(kind: str | None, screen_text: str) -> bool:
+    """Inspect `hc read` screen output for an unsent draft in the agent's input box."""
+    if not screen_text:
+        return False
+    lines = [ln.rstrip() for ln in screen_text.splitlines()]
+    # Find horizontal divider indices near the bottom of the screen (Claude & agy input box).
+    dividers = [i for i, ln in enumerate(lines) if DIVIDER_RE.match(ln)]
+    if len(dividers) >= 2 and 1 <= (dividers[-1] - dividers[-2]) <= 15:
+        box_lines = lines[dividers[-2] + 1 : dividers[-1]]
+        prompt_text_lines: list[str] = []
+        for raw in box_lines:
+            cleaned = raw.replace("\xa0", " ").strip()
+            if not cleaned:
+                continue
+            if cleaned.startswith(("❯", ">")):
+                after = cleaned[1:].strip()
+                if after:
+                    prompt_text_lines.append(after)
+            else:
+                prompt_text_lines.append(cleaned)
+        if not prompt_text_lines:
+            return False
+        joined = " ".join(prompt_text_lines).strip()
+        if any(pat.search(joined) for pat in EMPTY_PLACEHOLDER_PATTERNS):
+            return False
+        return True
+
+    # Fallback for simple prompts (e.g. fake agent or non-boxed TUI): inspect last non-empty prompt line.
+    if kind == "fake":
+        for ln in reversed(lines):
+            s = ln.replace("\xa0", " ").strip()
+            if not s:
+                continue
+            if s.startswith("PROMPT>"):
+                return bool(s[len("PROMPT>") :].strip())
+            break
+    return False
+
+
+def sanitize_argv(kind: str, orig_argv: list[str]) -> list[str]:
+    """Preserve reusable CLI flags from the original argv while stripping resume/prompt flags."""
+    if not orig_argv:
+        return [kind]
+    exe = orig_argv[0]
+    rest = orig_argv[1:]
+
+    if kind == "claude":
+        out = [exe]
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--":
+                break
+            if tok in CLAUDE_DROP_BOOL_FLAGS:
+                i += 1
+                continue
+            if tok in CLAUDE_DROP_VALUE_FLAGS:
+                i += 2 if (i + 1 < len(rest) and not rest[i + 1].startswith("-")) else 1
+                continue
+            if any(tok.startswith(f + "=") for f in CLAUDE_DROP_VALUE_FLAGS):
+                i += 1
+                continue
+            if tok in CLAUDE_VALUE_FLAGS:
+                out.append(tok)
+                if i + 1 < len(rest):
+                    out.append(rest[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if tok.startswith("-"):
+                out.append(tok)
+                i += 1
+                continue
+            # Drop positional prompt text.
+            i += 1
+        return out
+
+    if kind == "agy":
+        out = [exe]
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--":
+                break
+            if tok in AGY_DROP_BOOL_FLAGS:
+                i += 1
+                continue
+            if tok in AGY_DROP_VALUE_FLAGS:
+                i += 2 if (i + 1 < len(rest) and not rest[i + 1].startswith("-")) else 1
+                continue
+            if any(tok.startswith(f + "=") for f in AGY_DROP_VALUE_FLAGS):
+                i += 1
+                continue
+            if tok in AGY_VALUE_FLAGS:
+                out.append(tok)
+                if i + 1 < len(rest):
+                    out.append(rest[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if tok.startswith("-"):
+                out.append(tok)
+                i += 1
+                continue
+            i += 1
+        return out
+
+    if kind == "codex":
+        out = [exe]
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--":
+                break
+            if tok == "resume":
+                # Skip `resume` and optional session id / --last
+                i += 1
+                if i < len(rest) and (rest[i] == "--last" or not rest[i].startswith("-")):
+                    i += 1
+                continue
+            if tok in CODEX_VALUE_FLAGS:
+                out.append(tok)
+                if i + 1 < len(rest):
+                    out.append(rest[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if tok.startswith("-"):
+                out.append(tok)
+                i += 1
+                continue
+            i += 1
+        return out
+
+    if kind == "fake":
+        out = [exe]
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok in ("--resume", "--message"):
+                i += 2
+                continue
+            if tok.startswith(("--resume=", "--message=")):
+                i += 1
+                continue
+            out.append(tok)
+            i += 1
+        return out
+
+    return [exe]
+
+
+def build_resume_argv(
+    kind: str,
+    session_id: str,
+    sanitized_argv: list[str],
+    message: str | None = None,
+) -> list[str]:
+    """Construct the exact resume command for the given agent kind."""
+    base = list(sanitized_argv) if sanitized_argv else [kind]
+    exe = base[0]
+    flags = base[1:]
+
+    if kind == "claude":
+        cmd = [exe, "--resume", session_id, *flags]
+        if message:
+            cmd.extend(["--", message])
+        return cmd
+
+    if kind == "agy":
+        cmd = [exe, f"--conversation={session_id}", *flags]
+        if message:
+            cmd.extend(["-i", message])
+        return cmd
+
+    if kind == "codex":
+        cmd = [exe, "resume", *flags, session_id]
+        if message:
+            cmd.append(message)
+        return cmd
+
+    if kind == "fake":
+        cmd = [exe, *flags, "--resume", session_id]
+        if message:
+            cmd.extend(["--message", message])
+        return cmd
+
+    raise ValueError(f"Unsupported agent kind: {kind}")
+
+
+def evaluate_terminal(
+    term: dict[str, Any],
+    all_terms: list[dict[str, Any]],
+    proc_table: dict[int, ProcInfo],
+    config: Config,
+    *,
+    focused_terminal: str | None = None,
+    screen_text: str | None = None,
+    session_resolver=resolve_session_id,
+    now_ms: int | None = None,
+    force: bool = False,
+) -> EvalResult:
+    """Pure decision engine determining whether a terminal is eligible to hibernate."""
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    address = term["address"]
+    labels = dict(term.get("labels") or {})
+    fg = term.get("foreground") or {}
+    fg_pid = fg.get("pid")
+    fg_argv = list(fg.get("argv") or [])
+    cwd = fg.get("cwd") or term.get("cwd") or ""
+    title = term.get("title") or labels.get("hib.title") or address
+
+    # Already hibernated?
+    if labels.get("hib.kind"):
+        hib_rss = 0.0
+        try:
+            hib_rss = float(labels.get("hib.rss_mb", "0"))
+        except ValueError:
+            hib_rss = 0.0
+        rearm = term.get("state") == "live" and is_shell_foreground(term) and not is_stub_running(term)
+        return EvalResult(
+            address=address,
+            kind=labels.get("hib.kind"),
+            app=labels.get("hib.app"),
+            state="hibernated",
+            hibernated=True,
+            needs_rearm=rearm,
+            eligible=False,
+            reasons=["needs re-arm (shell at prompt)"] if rearm else ["already hibernated"],
+            idle_minutes=None,
+            rss_mb=hib_rss,
+            session_id=labels.get("hib.session"),
+            title=labels.get("hib.title") or title,
+            cwd=labels.get("hib.cwd") or cwd,
+            fg_pid=fg_pid,
+            fg_argv=fg_argv,
+            labels=labels,
+        )
+
+    kind, app = detect_agent_kind(term)
+    status = term.get("status") or {}
+    state = status.get("state") or ("finished" if term.get("state") != "live" else "unknown")
+    rss_mb = tree_rss_mb(fg_pid, proc_table)
+    status_ms = term.get("status_ms")
+    idle_mins = round(max(0.0, (now - status_ms) / 60000.0), 1) if isinstance(status_ms, (int, float)) else None
+
+    if kind is None:
+        return EvalResult(
+            address=address,
+            kind=None,
+            app=app,
+            state=state,
+            hibernated=False,
+            needs_rearm=False,
+            eligible=False,
+            reasons=["not a supported agent"],
+            idle_minutes=idle_mins,
+            rss_mb=rss_mb,
+            session_id=None,
+            title=title,
+            cwd=cwd,
+            fg_pid=fg_pid,
+            fg_argv=fg_argv,
+            labels=labels,
+        )
+
+    reasons: list[str] = []
+
+    if term.get("state") != "live":
+        reasons.append("not live")
+
+    if state not in ("idle", "done"):
+        reasons.append(f"state={state}")
+
+    if not fg_pid:
+        reasons.append("no foreground pid")
+    elif term.get("pid") is None or term.get("pid") == fg_pid:
+        reasons.append("no parent shell (direct process)")
+
+    # Child terminals check
+    live_children = [
+        other["address"]
+        for other in all_terms
+        if other.get("parent") == address and other.get("state") == "live"
+    ]
+    if live_children:
+        reasons.append(f"has child terminals ({','.join(live_children)})")
+
+    # Busy children check
+    busy = find_busy_children(fg_pid, proc_table, config.busy_cpu_percent)
+    if busy:
+        reasons.append(f"busy children ({', '.join(busy[:3])})")
+
+    # Draft in input box check
+    if screen_text is not None and detect_draft(kind, screen_text):
+        reasons.append("unsent draft in input box")
+
+    # Session ID & transcript freshness
+    session_id, transcript_path = session_resolver(kind, fg_pid, term, proc_table)
+    if not session_id:
+        reasons.append("no session id")
+
+    # Policy guards (overridable with --force)
+    if not force:
+        if _is_on_never_list(address, term.get("name"), cwd, labels, config):
+            reasons.append("on never list")
+
+        if focused_terminal and focused_terminal == address:
+            reasons.append("focused pane")
+
+        if config.idle_minutes > 0:
+            if idle_mins is None:
+                reasons.append("idle time unknown")
+            elif idle_mins < config.idle_minutes:
+                reasons.append(f"idle {idle_mins:.1f}m < {config.idle_minutes:g}m")
+
+            if transcript_path and config.transcript_quiet_seconds > 0:
+                try:
+                    age_s = (now / 1000.0) - transcript_path.stat().st_mtime
+                    if age_s < config.transcript_quiet_seconds:
+                        reasons.append(f"transcript active {int(age_s)}s ago")
+                except OSError:
+                    pass
+
+    return EvalResult(
+        address=address,
+        kind=kind,
+        app=app,
+        state=state,
+        hibernated=False,
+        needs_rearm=False,
+        eligible=len(reasons) == 0,
+        reasons=reasons,
+        idle_minutes=idle_mins,
+        rss_mb=rss_mb,
+        session_id=session_id,
+        title=title,
+        cwd=cwd,
+        fg_pid=fg_pid,
+        fg_argv=fg_argv,
+        labels=labels,
+    )
+
+
+def _is_on_never_list(
+    address: str,
+    name: str | None,
+    cwd: str,
+    labels: dict[str, str],
+    config: Config,
+) -> bool:
+    if address in config.never_addresses:
+        return True
+    if name and name in config.never_names:
+        return True
+    if labels.get("hib.never", "").lower() in ("1", "true", "yes"):
+        return True
+    for k, v in config.never_labels.items():
+        if labels.get(k) == v:
+            return True
+    if cwd:
+        real_cwd = os.path.realpath(cwd)
+        for prefix in config.never_cwds:
+            real_pre = os.path.realpath(prefix)
+            if real_cwd == real_pre or real_cwd.startswith(real_pre + os.sep):
+                return True
+    return False
+
+
+def collect_evaluations(
+    client: HcClient,
+    config: Config,
+    *,
+    force: bool = False,
+    target_address: str | None = None,
+) -> list[EvalResult]:
+    listed = client.ls(include_all=False)
+    detailed: list[dict[str, Any]] = []
+    for item in listed:
+        addr = item["address"]
+        try:
+            detailed.append(client.get(addr))
+        except subprocess.CalledProcessError:
+            continue
+
+    proc_table = read_process_table()
+    focused = get_focused_terminal(client.session)
+    results: list[EvalResult] = []
+
+    for term in detailed:
+        if target_address and term["address"] != target_address:
+            continue
+        labels = term.get("labels") or {}
+        kind, _ = detect_agent_kind(term)
+        if not labels.get("hib.kind") and kind is None:
+            if target_address:
+                results.append(
+                    evaluate_terminal(term, detailed, proc_table, config, focused_terminal=focused, force=force)
+                )
+            continue
+        screen = None
+        if kind is not None and not labels.get("hib.kind"):
+            screen = client.read(term["address"], lines=0)
+        results.append(
+            evaluate_terminal(
+                term,
+                detailed,
+                proc_table,
+                config,
+                focused_terminal=focused,
+                screen_text=screen,
+                force=force,
+            )
+        )
+    return results
+
+
+def _shell_stub_command(session: str, address: str) -> str:
+    script = str(Path(__file__).resolve())
+    py = sys.executable or "python3"
+    # Leading space keeps stub launches out of interactive shell history (fish/zsh/bash).
+    return f" {shlex.quote(py)} {shlex.quote(script)} --session {shlex.quote(session)} stub --terminal {shlex.quote(address)}"
+
+
+def _send_clean_quit(client: HcClient, address: str, kind: str) -> None:
+    if kind in ("claude", "fake"):
+        client.send(address, "/exit")
+    elif kind in ("agy", "codex"):
+        client.keys(address, "ctrl+d")
+        time.sleep(0.4)
+        client.keys(address, "ctrl+d")
+
+
+def hibernate_terminal(
+    client: HcClient,
+    config: Config,
+    address: str,
+    *,
+    force: bool = False,
+) -> tuple[bool, str]:
+    """Hibernate one terminal with strict re-checks before quitting or signaling."""
+    evals = collect_evaluations(client, config, force=force, target_address=address)
+    if not evals:
+        return False, f"{address}: terminal not found"
+    ev = evals[0]
+    if not ev.eligible:
+        return False, f"{address}: not eligible ({'; '.join(ev.reasons)})"
+    assert ev.kind and ev.session_id and ev.fg_pid
+
+    target_pid = ev.fg_pid
+    target_lstart = process_lstart(target_pid)
+    if not target_lstart:
+        return False, f"{address}: foreground pid {target_pid} vanished before hibernate"
+
+    sanitized = sanitize_argv(ev.kind, ev.fg_argv)
+    hib_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    label_payload = {
+        "hib.kind": ev.kind,
+        "hib.app": ev.app or ev.kind,
+        "hib.state": ev.state,
+        "hib.session": ev.session_id,
+        "hib.argv": json.dumps(sanitized),
+        "hib.cwd": ev.cwd,
+        "hib.title": ev.title,
+        "hib.rss_mb": f"{ev.rss_mb:.1f}",
+        "hib.at": hib_at,
+    }
+
+    # Final TOCTOU re-check immediately before mutating anything.
+    fresh_evals = collect_evaluations(client, config, force=force, target_address=address)
+    if not fresh_evals or not fresh_evals[0].eligible or fresh_evals[0].fg_pid != target_pid:
+        why = "; ".join(fresh_evals[0].reasons) if fresh_evals else "vanished"
+        return False, f"{address}: state changed during re-check ({why})"
+
+    client.label(address, label_payload)
+
+    # Attempt clean quit first.
+    _send_clean_quit(client, address, ev.kind)
+    deadline = time.monotonic() + config.quit_timeout_seconds
+    exited = False
+    while time.monotonic() < deadline:
+        if not pid_alive(target_pid):
+            exited = True
+            break
+        try:
+            cur = client.get(address)
+            cur_fg = (cur.get("foreground") or {}).get("pid")
+            if cur_fg != target_pid and not pid_alive(target_pid):
+                exited = True
+                break
+        except subprocess.CalledProcessError:
+            break
+        time.sleep(0.25)
+
+    # Fallback: SIGTERM strictly to the re-verified foreground PID (never by pattern).
+    if not exited:
+        try:
+            cur = client.get(address)
+            cur_fg = (cur.get("foreground") or {}).get("pid")
+        except subprocess.CalledProcessError:
+            cur_fg = None
+        if cur_fg == target_pid and process_lstart(target_pid) == target_lstart:
+            try:
+                os.kill(target_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                exited = True
+            if not exited:
+                fb_deadline = time.monotonic() + 5.0
+                while time.monotonic() < fb_deadline:
+                    if not pid_alive(target_pid):
+                        exited = True
+                        break
+                    time.sleep(0.25)
+        elif not pid_alive(target_pid):
+            exited = True
+
+    if not exited:
+        client.clear_hib_labels(address)
+        return False, f"{address}: pid {target_pid} did not exit cleanly; aborted and cleared labels"
+
+    # Wait briefly for the pane's parent shell to become foreground.
+    shell_deadline = time.monotonic() + 5.0
+    while time.monotonic() < shell_deadline:
+        try:
+            cur = client.get(address)
+            if cur.get("state") != "live":
+                return False, f"{address}: terminal finished unexpectedly after agent exit"
+            if is_shell_foreground(cur):
+                break
+        except subprocess.CalledProcessError:
+            break
+        time.sleep(0.2)
+
+    # Start the stub in place inside the pane's shell.
+    stub_cmd = _shell_stub_command(client.session, address)
+    client.send(address, stub_cmd)
+
+    stub_deadline = time.monotonic() + 5.0
+    while time.monotonic() < stub_deadline:
+        try:
+            cur = client.get(address)
+            if is_stub_running(cur):
+                return True, f"{address}: hibernated {ev.kind} ({ev.session_id[:8]}), freed ~{ev.rss_mb:.1f} MB"
+        except subprocess.CalledProcessError:
+            pass
+        time.sleep(0.2)
+
+    return True, f"{address}: hibernated {ev.kind} ({ev.session_id[:8]}), stub launched (pending confirm)"
+
+
+def rearm_stub(client: HcClient, address: str) -> tuple[bool, str]:
+    """Re-launch the stub in a pane carrying hib.* labels that returned to a shell (e.g. after reboot)."""
+    term = client.get(address)
+    labels = term.get("labels") or {}
+    if not labels.get("hib.kind"):
+        return False, f"{address}: not hibernated"
+    if is_stub_running(term):
+        return True, f"{address}: stub already running"
+    if not is_shell_foreground(term):
+        return False, f"{address}: foreground is not a shell; cannot re-arm"
+    client.send(address, _shell_stub_command(client.session, address))
+    return True, f"{address}: re-armed stub for {labels.get('hib.kind')}"
+
+
+def wake_terminal(client: HcClient, address: str, message: str | None = None) -> tuple[bool, str]:
+    """Wake a hibernated pane, either via the running stub or directly from a post-reboot shell."""
+    try:
+        term = client.get(address)
+    except subprocess.CalledProcessError as exc:
+        return False, f"{address}: {exc.stderr.strip() or 'not found'}"
+    labels = term.get("labels") or {}
+    kind = labels.get("hib.kind")
+    if not kind:
+        return False, f"{address}: not hibernated"
+
+    if is_stub_running(term):
+        if message:
+            client.send(address, message, force=True)
+        else:
+            client.keys(address, "enter")
+        return True, f"{address}: wake signal sent to {kind} stub"
+
+    # Pane restarted into a shell (e.g. after reboot) while retaining hib.* labels: resume directly.
+    if is_shell_foreground(term):
+        session_id = labels.get("hib.session", "")
+        cwd = labels.get("hib.cwd") or term.get("cwd") or ""
+        try:
+            orig_argv = json.loads(labels.get("hib.argv", "[]"))
+        except json.JSONDecodeError:
+            orig_argv = [kind]
+        cmd = build_resume_argv(kind, session_id, orig_argv, message=message)
+        client.clear_hib_labels(address)
+        shell_line = " " + (f"cd {shlex.quote(cwd)} && " if cwd and os.path.isdir(cwd) else "") + shlex.join(cmd)
+        client.send(address, shell_line)
+        return True, f"{address}: resumed {kind} directly from shell"
+
+    return False, f"{address}: unexpected foreground process; run forget if already resumed"
+
+
+def forget_terminal(client: HcClient, address: str) -> tuple[bool, str]:
+    """Remove hibernate state and stop the stub (if running) without resuming the agent."""
+    try:
+        term = client.get(address)
+    except subprocess.CalledProcessError as exc:
+        return False, f"{address}: {exc.stderr.strip() or 'not found'}"
+    labels = term.get("labels") or {}
+    had_labels = any(k in labels for k in HIB_KEYS)
+    stub_up = is_stub_running(term)
+    if had_labels:
+        client.clear_hib_labels(address)
+    if stub_up:
+        client.keys(address, "ctrl+c")
+    if not had_labels and not stub_up:
+        return False, f"{address}: no hibernate metadata"
+    return True, f"{address}: forgot hibernate state"
+
+
+def _emit_osc_7501(state: str, app: str) -> None:
+    if state not in ("idle", "done", "working", "blocked", "error"):
+        state = "idle"
+    clean_app = re.sub(r"[^a-zA-Z0-9._-]", "", app or "")
+    payload = f"state={state}:app={clean_app}" if clean_app else f"state={state}"
+    sys.stdout.write(f"\x1b]7501;{payload}\x1b\\")
+    sys.stdout.flush()
+
+
+def _emit_osc_title(title: str) -> None:
+    safe = title.replace("\x07", "").replace("\x1b", "").replace("\n", " ").strip()
+    sys.stdout.write(f"\x1b]2;{safe}\x07")
+    sys.stdout.flush()
+
+
+def _reset_tty_sane() -> None:
+    """Exit alt-screen/mouse/bracketed-paste modes left behind by an interrupted TUI."""
+    sys.stdout.write("\x1b[?1049l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m\x1b[2J\x1b[H")
+    sys.stdout.flush()
+    if sys.stdin.isatty():
+        try:
+            attrs = termios.tcgetattr(sys.stdin.fileno())
+            attrs[0] |= termios.ICRNL
+            attrs[3] |= termios.ICANON | termios.ECHO | termios.ISIG
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, attrs)
+        except termios.error:
+            pass
+
+
+def _format_hib_time(iso_utc: str) -> str:
+    if not iso_utc:
+        return "just now"
+    try:
+        ts = dt.datetime.strptime(iso_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        local_ts = ts.astimezone()
+        return local_ts.strftime("%H:%M")
+    except ValueError:
+        return iso_utc
+
+
+def cmd_stub(args: argparse.Namespace) -> int:
+    """Minimal interactive stub held in a hibernated pane until Enter or a typed message wakes it."""
+    client = HcClient(session=args.session)
+    labels: dict[str, str] = {}
+    try:
+        term = client.get(args.terminal)
+        labels = dict(term.get("labels") or {})
+    except (subprocess.CalledProcessError, OSError):
+        pass
+
+    kind = labels.get("hib.kind") or args.kind or "claude"
+    app = labels.get("hib.app") or kind
+    prev_state = labels.get("hib.state") or "idle"
+    session_id = labels.get("hib.session") or args.session_id or ""
+    cwd = labels.get("hib.cwd") or os.getcwd()
+    title = labels.get("hib.title") or args.terminal
+    rss_mb = labels.get("hib.rss_mb") or "0"
+    hib_at = labels.get("hib.at") or ""
+    try:
+        sanitized_argv = json.loads(labels.get("hib.argv") or "[]")
+    except json.JSONDecodeError:
+        sanitized_argv = [kind]
+
+    _reset_tty_sane()
+    _emit_osc_7501(prev_state, app)
+    _emit_osc_title(f"💤 {title}")
+
+    shown_time = _format_hib_time(hib_at)
+    sys.stdout.write(
+        f"\n  💤 {title}  hibernated {shown_time}, freed {rss_mb} MB. Enter to resume, or type a message.\n"
+        f"     [{kind} · {session_id[:12]} · {cwd}]\n\n"
+    )
+    sys.stdout.flush()
+
+    try:
+        line = input("  > ")
+    except (KeyboardInterrupt, EOFError):
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return 0
+
+    # Strip bracketed paste wrappers if a client emitted them anyway.
+    message = line.replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
+
+    try:
+        client.clear_hib_labels(args.terminal)
+    except (subprocess.CalledProcessError, OSError):
+        pass
+
+    _emit_osc_title(title)
+    if cwd and os.path.isdir(cwd):
+        os.chdir(cwd)
+
+    resume_argv = build_resume_argv(kind, session_id, sanitized_argv, message=message or None)
+    sys.stdout.write(f"  Waking {kind} ({session_id[:8]})...\n")
+    sys.stdout.flush()
+    os.execvp(resume_argv[0], resume_argv)
+    return 0  # unreachable
+
+
+def _format_idle(mins: float | None) -> str:
+    if mins is None:
+        return "-"
+    if mins < 60:
+        return f"{mins:.0f}m"
+    return f"{mins / 60.0:.1f}h"
+
+
+def print_status_table(results: list[EvalResult], session: str) -> None:
+    if not results:
+        print(f"No agent terminals found in hc session '{session}'.")
+        return
+    header = f"{'ADDR':<6} {'KIND':<7} {'STATE':<10} {'IDLE':>6} {'RSS':>8}  {'SESSION':<10}  VERDICT"
+    print(header)
+    print("-" * len(header) + "-" * 24)
+    total_live_rss = 0.0
+    eligible_rss = 0.0
+    hib_saved_rss = 0.0
+    for r in results:
+        if r.hibernated:
+            hib_saved_rss += r.rss_mb
+            verdict = "hibernated (needs re-arm)" if r.needs_rearm else f"hibernated (freed {r.rss_mb:.0f} MB)"
+        elif r.eligible:
+            total_live_rss += r.rss_mb
+            eligible_rss += r.rss_mb
+            verdict = "WOULD HIBERNATE"
+        else:
+            total_live_rss += r.rss_mb
+            verdict = "skip: " + "; ".join(r.reasons)
+        sid = (r.session_id or "-")[:8]
+        rss_col = f"{r.rss_mb:.0f} MB"
+        print(
+            f"{r.address:<6} {(r.kind or '-'):<7} {r.state:<10} {_format_idle(r.idle_minutes):>6} "
+            f"{rss_col:>8}  {sid:<10}  {verdict}"
+        )
+    print(
+        f"\nSummary ({session}): {len(results)} agent panes | live RSS: {total_live_rss:.0f} MB | "
+        f"reclaimable: {eligible_rss:.0f} MB | already freed: {hib_saved_rss:.0f} MB"
+    )
+
+
+def eval_to_dict(r: EvalResult) -> dict[str, Any]:
+    return {
+        "address": r.address,
+        "kind": r.kind,
+        "app": r.app,
+        "state": r.state,
+        "hibernated": r.hibernated,
+        "needs_rearm": r.needs_rearm,
+        "eligible": r.eligible,
+        "reasons": r.reasons,
+        "idle_minutes": r.idle_minutes,
+        "rss_mb": r.rss_mb,
+        "session_id": r.session_id,
+        "title": r.title,
+        "cwd": r.cwd,
+        "fg_pid": r.fg_pid,
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config, args.idle_minutes)
+    client = HcClient(session=args.session)
+    results = collect_evaluations(client, cfg)
+    if args.json:
+        print(json.dumps({"session": args.session, "terminals": [eval_to_dict(r) for r in results]}, indent=2))
+    else:
+        print_status_table(results, args.session)
+    return 0
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config, args.idle_minutes)
+    client = HcClient(session=args.session)
+    results = collect_evaluations(client, cfg)
+    if not args.apply:
+        print("(dry-run; pass --apply to hibernate eligible terminals)\n")
+        print_status_table(results, args.session)
+        return 0
+
+    rc = 0
+    acted = 0
+    for r in results:
+        if r.hibernated and r.needs_rearm:
+            ok, msg = rearm_stub(client, r.address)
+            print(msg)
+            acted += 1
+            if not ok:
+                rc = 1
+        elif r.eligible:
+            ok, msg = hibernate_terminal(client, cfg, r.address, force=False)
+            print(msg)
+            acted += 1
+            if not ok:
+                rc = 1
+    if acted == 0:
+        print("No eligible terminals to hibernate.")
+    return rc
+
+
+def cmd_hibernate(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config, args.idle_minutes)
+    client = HcClient(session=args.session)
+    ok, msg = hibernate_terminal(client, cfg, args.terminal, force=args.force)
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_wake(args: argparse.Namespace) -> int:
+    client = HcClient(session=args.session)
+    if args.all:
+        listed = client.ls(include_all=False)
+        rc = 0
+        count = 0
+        for item in listed:
+            try:
+                term = client.get(item["address"])
+            except subprocess.CalledProcessError:
+                continue
+            if (term.get("labels") or {}).get("hib.kind"):
+                ok, msg = wake_terminal(client, item["address"], message=args.message)
+                print(msg)
+                count += 1
+                if not ok:
+                    rc = 1
+        if count == 0:
+            print("No hibernated terminals found.")
+        return rc
+    if not args.terminal:
+        print("error: specify a terminal address (e.g. t7) or --all", file=sys.stderr)
+        return 2
+    ok, msg = wake_terminal(client, args.terminal, message=args.message)
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_forget(args: argparse.Namespace) -> int:
+    client = HcClient(session=args.session)
+    ok, msg = forget_terminal(client, args.terminal)
+    print(msg)
+    return 0 if ok else 1
+
+
+def _add_common_flags(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    d_session = argparse.SUPPRESS if suppress_defaults else "default"
+    d_none = argparse.SUPPRESS if suppress_defaults else None
+    parser.add_argument("--session", default=d_session, help="hc session name (default: default)")
+    parser.add_argument("--config", type=Path, default=d_none, help="Path to config.toml")
+    parser.add_argument("--idle-minutes", type=float, default=d_none, help="Override idle threshold in minutes")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hc-hibernate",
+        description="Hibernate idle coding-agent terminals in herdr-core (hc) and resume them on demand.",
+    )
+    _add_common_flags(p, suppress_defaults=False)
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show all agent terminals, idle time, RSS, and verdict (read-only)")
+    _add_common_flags(p_status, suppress_defaults=True)
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_status.set_defaults(func=cmd_status)
+
+    p_scan = sub.add_parser("scan", help="Hibernate eligible terminals (dry-run unless --apply)")
+    _add_common_flags(p_scan, suppress_defaults=True)
+    p_scan.add_argument("--apply", action="store_true", help="Actually hibernate eligible terminals")
+    p_scan.set_defaults(func=cmd_scan)
+
+    p_hib = sub.add_parser("hibernate", help="Hibernate one terminal")
+    _add_common_flags(p_hib, suppress_defaults=True)
+    p_hib.add_argument("terminal", help="Terminal address, e.g. t7")
+    p_hib.add_argument("--force", action="store_true", help="Bypass idle threshold, focus, and never-list checks")
+    p_hib.set_defaults(func=cmd_hibernate)
+
+    p_wake = sub.add_parser("wake", help="Wake one hibernated terminal or --all")
+    _add_common_flags(p_wake, suppress_defaults=True)
+    p_wake.add_argument("terminal", nargs="?", help="Terminal address, e.g. t7")
+    p_wake.add_argument("--all", action="store_true", help="Wake all hibernated terminals")
+    p_wake.add_argument("-m", "--message", default=None, help="Optional first prompt to send upon resume")
+    p_wake.set_defaults(func=cmd_wake)
+
+    p_forget = sub.add_parser("forget", help="Clear hibernate labels and stop stub without resuming")
+    _add_common_flags(p_forget, suppress_defaults=True)
+    p_forget.add_argument("terminal", help="Terminal address, e.g. t7")
+    p_forget.set_defaults(func=cmd_forget)
+
+    p_stub = sub.add_parser("stub", help="Run the interactive hibernation placeholder inside a pane")
+    _add_common_flags(p_stub, suppress_defaults=True)
+    p_stub.add_argument("--terminal", required=True, help="Terminal address hosting this stub")
+    p_stub.add_argument("--kind", default=None, help="Fallback agent kind if labels are unavailable")
+    p_stub.add_argument("--session-id", default=None, help="Fallback session id if labels are unavailable")
+    p_stub.set_defaults(func=cmd_stub)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+BRIEF.md
+mods/*/gpui-kit.d.ts
+mods/*/herdr.d.ts
+
