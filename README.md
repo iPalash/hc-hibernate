@@ -107,8 +107,9 @@ Verified against `hc 0.1.22`:
 `mods/hibernate/` provides:
 
 - **Click-to-wake**: focusing a hibernated pane automatically wakes its stub.
-- **Status strip**: displays `💤 <count> hibernated · <MB> freed`, quick focus chips, and Hibernate / Wake all buttons.
-- **Palette & key commands**: `hibernate.hibernate_focused`, `hibernate.wake_focused`, `hibernate.wake_all`, `hibernate.scan_apply`.
+- **Auto-hibernate toggle (`auto: on/off`)**: persisted in shared state (default off), runs `hc-hibernate --idle-minutes <N> scan --apply` every `interval_minutes` via `cx.timer` with a shared lock so only one copy scans across layouts/windows. Configure `interval_minutes` (default `15`) and `idle_minutes` (default `30`) in `mod.json` `props` (or on the layout node).
+- **Status strip**: displays `💤 <count> hibernated · <MB> freed`, `auto: on/off`, last scan time & result, quick focus chips, and Hibernate / Wake all buttons.
+- **Palette & key commands**: `hibernate.hibernate_focused`, `hibernate.wake_focused`, `hibernate.wake_all`, `hibernate.scan_apply`, `hibernate.toggle_auto`.
 
 Validate without installing:
 
@@ -116,10 +117,10 @@ Validate without installing:
 herdr-app check mods/hibernate
 ```
 
-To install manually when ready:
+To install manually when ready (note: `herdr-app` follows symlinks when scanning `mods/`, but macOS FSEvents only hot-reloads saves on plain files inside `~/.config/herdr-app/mods/`, and auto-docking only modifies personal layouts cloned via `layout.clone`, not the shipped `main` layout):
 
 ```sh
-ln -s ~/personal/hc-hibernate/mods/hibernate ~/.config/herdr-app/mods/hibernate
+cp -R ~/personal/hc-hibernate/mods/hibernate ~/.config/herdr-app/mods/hibernate
 ```
 
 Optional keybinding in `~/.config/herdr-app/keys.json`:

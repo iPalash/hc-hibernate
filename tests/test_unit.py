@@ -286,6 +286,45 @@ class TestSessionTitles(unittest.TestCase):
             )
 
 
+class TestStubInputParser(unittest.TestCase):
+    def test_empty_enter_submits_empty_string(self):
+        p = hh.StubInputParser()
+        p.feed("\r")
+        self.assertTrue(p.submitted)
+        self.assertEqual(p.text(), "")
+
+    def test_4000_char_bracketed_paste_and_enter(self):
+        payload = ("long-message-chunk-" * 220)[:4000]
+        p = hh.StubInputParser()
+        stream = f"\x1b[200~{payload}\x1b[201~\r"
+        # Feed in small chunks to exercise split escape sequences and multi-read assembly.
+        for i in range(0, len(stream), 7):
+            p.feed(stream[i : i + 7])
+        self.assertTrue(p.submitted)
+        self.assertEqual(len(p.text()), 4000)
+        self.assertEqual(p.text(), payload)
+
+    def test_multiline_bracketed_paste_preserved_as_one_prompt(self):
+        p = hh.StubInputParser()
+        p.feed("\x1b[200~line one\r\nline two\rline three\nline four\x1b[201~")
+        self.assertFalse(p.submitted)
+        p.feed("\r")
+        self.assertTrue(p.submitted)
+        self.assertEqual(p.text(), "line one\nline two\nline three\nline four")
+
+    def test_backspace_ctrl_u_ctrl_c_and_csi_ignored(self):
+        p = hh.StubInputParser()
+        p.feed("hellx\x7fo\x1b[A\x1b[I world")
+        self.assertEqual(p.text(), "hello world")
+        p.feed("\x15fresh\r")
+        self.assertTrue(p.submitted)
+        self.assertEqual(p.text(), "fresh")
+
+        p2 = hh.StubInputParser()
+        p2.feed("partial\x03")
+        self.assertTrue(p2.aborted)
+
+
 class TestProcessTreeAndGuards(unittest.TestCase):
     def test_idle_mcp_children_allowed_and_rss_summed(self):
         procs = make_procs(
@@ -599,6 +638,25 @@ class TestIsolatedFakeAgentLifecycle(unittest.TestCase):
         screen2 = self.client.read(t1)
         self.assertIn("ECHO:second turn wake msg", screen2)
         self.assertIn("first turn hello", screen2)
+
+        # 4b. Hibernate again, then send a 4000-char message via `hc send` (exceeds macOS MAX_CANON=1024).
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t1)
+        self.assertTrue(ok, msg)
+        long_msg = ("LONG4K-" + "abcdefghij0123456789-" * 200)[:4000]
+        self.assertEqual(len(long_msg), 4000)
+        self.client.send(t1, long_msg, force=True)
+        self._wait_agent_ready(t1, ("done",))
+        hist = json.loads((self.workdir / "fake-001.json").read_text(encoding="utf-8"))
+        self.assertEqual(hist[-1], long_msg)
+
+        # 4c. Hibernate again, then send a multi-line message via `hc send` (delivered as one prompt).
+        ok, msg = hh.hibernate_terminal(self.client, cfg, t1)
+        self.assertTrue(ok, msg)
+        multiline_msg = "first line of prompt\nsecond line with details\nthird line end"
+        self.client.send(t1, multiline_msg, force=True)
+        self._wait_agent_ready(t1, ("done",))
+        hist2 = json.loads((self.workdir / "fake-001.json").read_text(encoding="utf-8"))
+        self.assertEqual(hist2[-1], multiline_msg)
 
         # 5. Hibernate again, then `forget` -> labels gone, back at shell!
         ok, msg = hh.hibernate_terminal(self.client, cfg, t1)

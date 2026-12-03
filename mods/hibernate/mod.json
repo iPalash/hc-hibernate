@@ -2,6 +2,10 @@
   "place": "bottom",
   "size": 28,
   "title": "Hibernate",
+  "props": {
+    "interval_minutes": 15,
+    "idle_minutes": 30
+  },
   "palette": [
     {
       "title": "Hibernate focused pane",
@@ -26,6 +30,12 @@
       "command": "hibernate.scan_apply",
       "group": "Hibernate",
       "words": "sleep idle ram scan"
+    },
+    {
+      "title": "Toggle auto-hibernate",
+      "command": "hibernate.toggle_auto",
+      "group": "Hibernate",
+      "words": "auto timer schedule sleep"
     }
   ]
 }

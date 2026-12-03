@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import dataclasses
 import datetime as dt
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import sqlite3
@@ -1432,8 +1434,10 @@ def _emit_osc_title(title: str) -> None:
 
 
 def _reset_tty_sane() -> None:
-    """Exit alt-screen/mouse/bracketed-paste modes left behind by an interrupted TUI."""
-    sys.stdout.write("\x1b[?1049l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m\x1b[2J\x1b[H")
+    """Exit alt-screen/mouse/focus/bracketed-paste modes left behind by an interrupted TUI."""
+    sys.stdout.write(
+        "\x1b[?1049l\x1b[?2004l\x1b[?1004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m\x1b[2J\x1b[H"
+    )
     sys.stdout.flush()
     if sys.stdin.isatty():
         try:
@@ -1443,6 +1447,247 @@ def _reset_tty_sane() -> None:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, attrs)
         except termios.error:
             pass
+
+
+class StubInputParser:
+    """Non-canonical terminal input state machine with no MAX_CANON line length limit.
+
+    Handles arbitrary-length input, bracketed paste (including embedded newlines),
+    backspace, Ctrl+U, Ctrl+C, Ctrl+D (on empty buffer), Enter, and stray CSI/SS3 sequences.
+    """
+
+    PASTE_START = "\x1b[200~"
+    PASTE_END = "\x1b[201~"
+
+    def __init__(self) -> None:
+        self.buf: list[str] = []
+        self.in_paste: bool = False
+        self.pending: str = ""
+        self.submitted: bool = False
+        self.aborted: bool = False
+        self.eof: bool = False
+        self.saw_paste: bool = False
+        self._last_was_cr_in_paste: bool = False
+
+    def text(self) -> str:
+        return "".join(self.buf)
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        """Feed decoded text and return UI echo events: ('append', s), ('backspace', ''), ('redraw', '')."""
+        events: list[tuple[str, str]] = []
+        data = self.pending + chunk
+        self.pending = ""
+        i = 0
+        n = len(data)
+
+        while i < n and not (self.submitted or self.aborted or self.eof):
+            ch = data[i]
+
+            # Handle escape sequences (bracketed paste markers + stray CSI/SS3 sequences).
+            if ch == "\x1b":
+                rem = data[i:]
+                if self.in_paste:
+                    if rem.startswith(self.PASTE_END):
+                        self.in_paste = False
+                        self._last_was_cr_in_paste = False
+                        events.append(("redraw", ""))
+                        i += len(self.PASTE_END)
+                        continue
+                    if self.PASTE_END.startswith(rem):
+                        self.pending = rem
+                        break
+                    # Literal ESC inside paste: ignore control char, keep scanning.
+                    i += 1
+                    continue
+
+                # Outside paste: check for bracketed paste start first.
+                if rem.startswith(self.PASTE_START):
+                    self.in_paste = True
+                    self.saw_paste = True
+                    self._last_was_cr_in_paste = False
+                    i += len(self.PASTE_START)
+                    continue
+                if self.PASTE_START.startswith(rem):
+                    self.pending = rem
+                    break
+                if rem.startswith(self.PASTE_END):
+                    i += len(self.PASTE_END)
+                    continue
+                if self.PASTE_END.startswith(rem):
+                    self.pending = rem
+                    break
+
+                # Consume complete CSI (\x1b[...<final>) or SS3 (\x1bO<char>) sequences cleanly.
+                if len(rem) == 1:
+                    self.pending = rem
+                    break
+                nxt = rem[1]
+                if nxt == "[":
+                    j = 2
+                    while j < len(rem) and not (0x40 <= ord(rem[j]) <= 0x7E):
+                        j += 1
+                    if j >= len(rem):
+                        # Incomplete CSI split across reads; wait unless absurdly long.
+                        if len(rem) < 32:
+                            self.pending = rem
+                            break
+                        i += 2
+                        continue
+                    i += j + 1
+                    continue
+                if nxt == "O":
+                    if len(rem) < 3:
+                        self.pending = rem
+                        break
+                    i += 3
+                    continue
+                i += 1
+                continue
+
+            if self.in_paste:
+                if ch == "\x03":
+                    self.aborted = True
+                    break
+                if ch == "\r":
+                    self.buf.append("\n")
+                    self._last_was_cr_in_paste = True
+                    i += 1
+                    continue
+                if ch == "\n":
+                    if not self._last_was_cr_in_paste:
+                        self.buf.append("\n")
+                    self._last_was_cr_in_paste = False
+                    i += 1
+                    continue
+                self._last_was_cr_in_paste = False
+                if ch == "\t" or ord(ch) >= 0x20:
+                    self.buf.append(ch)
+                i += 1
+                continue
+
+            # Outside bracketed paste.
+            if ch == "\x03":  # Ctrl+C
+                self.aborted = True
+                break
+            if ch == "\x04":  # Ctrl+D
+                if not self.buf:
+                    self.eof = True
+                    break
+                i += 1
+                continue
+            if ch == "\x15":  # Ctrl+U
+                if self.buf or self.saw_paste:
+                    self.buf.clear()
+                    self.saw_paste = False
+                    events.append(("redraw", ""))
+                i += 1
+                continue
+            if ch in ("\x7f", "\x08"):  # Backspace / DEL
+                if self.buf:
+                    self.buf.pop()
+                    events.append(("backspace", ""))
+                i += 1
+                continue
+            if ch in ("\r", "\n"):
+                # If a raw (unbracketed) multi-line paste puts \n before more printable bytes in one chunk,
+                # preserve it as an embedded newline instead of prematurely submitting.
+                rest_after = data[i + 1 :]
+                if ch == "\n" and rest_after and any(c not in ("\r", "\n") for c in rest_after):
+                    self.buf.append("\n")
+                    self.saw_paste = True
+                    i += 1
+                    continue
+                self.submitted = True
+                i += 1
+                break
+            if ch == "\t" or ord(ch) >= 0x20:
+                self.buf.append(ch)
+                events.append(("append", ch))
+            i += 1
+
+        return events
+
+    def flush_pending_esc(self) -> None:
+        """Drop a bare standalone ESC after a short idle timeout."""
+        if self.pending == "\x1b":
+            self.pending = ""
+
+
+def _render_stub_prompt(parser: StubInputParser, events: list[tuple[str, str]]) -> None:
+    text = parser.text()
+    compact = parser.saw_paste or "\n" in text or len(text) > 120
+    if compact:
+        if events:
+            lines = text.count("\n") + 1
+            suffix = f", {lines} lines" if lines > 1 else ""
+            sys.stdout.write(f"\r\x1b[2K  > [{len(text)} chars{suffix} — Enter to send, Ctrl+U to clear]")
+            sys.stdout.flush()
+        return
+    for kind, val in events:
+        if kind == "append":
+            sys.stdout.write(val)
+        elif kind == "backspace":
+            sys.stdout.write("\b \b")
+        elif kind == "redraw":
+            sys.stdout.write(f"\r\x1b[2K  > {text}")
+    sys.stdout.flush()
+
+
+def read_stub_input() -> str:
+    """Read wake input in non-canonical mode (no 1024-byte MAX_CANON cap) with bracketed paste."""
+    if not sys.stdin.isatty():
+        data = sys.stdin.read()
+        if not data:
+            raise EOFError
+        return data.replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
+
+    fd = sys.stdin.fileno()
+    orig_attrs = termios.tcgetattr(fd)
+    raw_attrs = termios.tcgetattr(fd)
+    # Non-canonical, no echo, no CR->NL translation, no XON/XOFF, handle Ctrl+C explicitly.
+    raw_attrs[0] &= ~(termios.ICRNL | termios.IXON | termios.INLCR | termios.IGNCR)
+    raw_attrs[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
+    raw_attrs[6][termios.VMIN] = 1
+    raw_attrs[6][termios.VTIME] = 0
+
+    parser = StubInputParser()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    sys.stdout.write("  > ")
+    sys.stdout.write("\x1b[?2004h")
+    sys.stdout.flush()
+
+    try:
+        termios.tcsetattr(fd, termios.TCSADRAIN, raw_attrs)
+        while not (parser.submitted or parser.aborted or parser.eof):
+            timeout = 0.05 if parser.pending else None
+            ready, _, _ = select.select([fd], [], [], timeout)
+            if not ready:
+                parser.flush_pending_esc()
+                continue
+            raw_bytes = os.read(fd, 4096)
+            if not raw_bytes:
+                parser.eof = True
+                break
+            decoded = decoder.decode(raw_bytes, final=False)
+            if decoded:
+                events = parser.feed(decoded)
+                _render_stub_prompt(parser, events)
+    finally:
+        sys.stdout.write("\x1b[?2004l")
+        sys.stdout.flush()
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, orig_attrs)
+        except termios.error:
+            pass
+
+    if parser.aborted:
+        raise KeyboardInterrupt
+    if parser.eof:
+        raise EOFError
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    return parser.text().strip()
 
 
 def _format_hib_time(iso_utc: str) -> str:
@@ -1491,14 +1736,11 @@ def cmd_stub(args: argparse.Namespace) -> int:
     sys.stdout.flush()
 
     try:
-        line = input("  > ")
+        message = read_stub_input()
     except (KeyboardInterrupt, EOFError):
         sys.stdout.write("\n")
         sys.stdout.flush()
         return 0
-
-    # Strip bracketed paste wrappers if a client emitted them anyway.
-    message = line.replace("\x1b[200~", "").replace("\x1b[201~", "").strip()
 
     try:
         client.clear_hib_labels(args.terminal)
