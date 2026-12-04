@@ -19,8 +19,8 @@ Supports **Claude Code** (`claude`), **Antigravity CLI** (`agy`), and **Codex CL
 Requires Python 3.11+ and `hc` on `PATH`.
 
 ```sh
-git clone git@github.com:iPalash/hc-hibernate.git ~/personal/hc-hibernate
-ln -sf ~/personal/hc-hibernate/hc-hibernate ~/.local/bin/hc-hibernate
+git clone https://github.com/iPalash/hc-hibernate.git ~/.local/share/hc-hibernate
+ln -sf ~/.local/share/hc-hibernate/hc-hibernate ~/.local/bin/hc-hibernate
 ```
 
 Verify:
@@ -120,7 +120,7 @@ herdr-app check mods/hibernate
 To install manually when ready (note: `herdr-app` follows symlinks when scanning `mods/`, but macOS FSEvents only hot-reloads saves on plain files inside `~/.config/herdr-app/mods/`, and auto-docking only modifies personal layouts cloned via `layout.clone`, not the shipped `main` layout):
 
 ```sh
-cp -R ~/personal/hc-hibernate/mods/hibernate ~/.config/herdr-app/mods/hibernate
+cp -R ~/.local/share/hc-hibernate/mods/hibernate ~/.config/herdr-app/mods/hibernate
 ```
 
 Optional keybinding in `~/.config/herdr-app/keys.json`:
