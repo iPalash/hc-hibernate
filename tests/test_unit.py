@@ -325,6 +325,38 @@ class TestStubInputParser(unittest.TestCase):
         self.assertTrue(p2.aborted)
 
 
+class TestInstallMod(unittest.TestCase):
+    def test_install_mod_copies_plain_files_and_replaces_symlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dummy_target = root / "old-dir"
+            dummy_target.mkdir()
+            dest = root / "herdr-app" / "mods" / "hibernate"
+            dest.parent.mkdir(parents=True)
+            dest.symlink_to(dummy_target)
+
+            dst_dir, copied = hh.install_mod_files(dest=dest)
+            self.assertEqual(dst_dir, dest)
+            self.assertFalse(dest.is_symlink())
+            self.assertTrue(dest.is_dir())
+            self.assertEqual(set(copied), {"mod.json", "main.js", "jsconfig.json"})
+            for name in copied:
+                f = dest / name
+                self.assertTrue(f.is_file())
+                self.assertFalse(f.is_symlink())
+
+            # CLI prints tab.new command and exits 0 without executing tab.new.
+            res = subprocess.run(
+                [sys.executable, str(ROOT / "hc_hibernate.py"), "install-mod", "--dest", str(dest)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("herdr-app do tab.new", res.stdout)
+            self.assertIn('"mod":"hibernate"', res.stdout)
+
+
 class TestProcessTreeAndGuards(unittest.TestCase):
     def test_idle_mcp_children_allowed_and_rss_summed(self):
         procs = make_procs(

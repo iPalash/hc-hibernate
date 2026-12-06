@@ -1894,6 +1894,53 @@ def cmd_wake(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+MOD_FILES = ("mod.json", "main.js", "jsconfig.json")
+TAB_NEW_CMD = """herdr-app do tab.new '{"name":"Hibernate","mod":"hibernate"}'"""
+
+
+def default_herdr_mod_dest() -> Path:
+    app_home = os.environ.get("HERDR_APP_HOME")
+    base = Path(app_home) if app_home else Path.home() / ".config" / "herdr-app"
+    return base / "mods" / "hibernate"
+
+
+def install_mod_files(dest: Path | None = None, source: Path | None = None) -> tuple[Path, list[str]]:
+    """Copy mods/hibernate into herdr-app's mods dir as plain files so FSEvents hot-reloads edits."""
+    src_dir = source or (Path(__file__).resolve().parent / "mods" / "hibernate")
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"Mod source directory not found: {src_dir}")
+    dst_dir = dest or default_herdr_mod_dest()
+    if dst_dir.is_symlink():
+        dst_dir.unlink()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    copied: list[str] = []
+    for name in MOD_FILES:
+        src_file = src_dir / name
+        if not src_file.is_file():
+            continue
+        dst_file = dst_dir / name
+        if dst_file.is_symlink():
+            dst_file.unlink()
+        dst_file.write_bytes(src_file.read_bytes())
+        copied.append(name)
+    if not copied:
+        raise FileNotFoundError(f"No mod files found in {src_dir}")
+    return dst_dir, copied
+
+
+def cmd_install_mod(args: argparse.Namespace) -> int:
+    try:
+        dst_dir, copied = install_mod_files(dest=args.dest)
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Installed herdr-app mod ({', '.join(copied)}) as plain files to:\n  {dst_dir}\n")
+    print("Open it as a tab in herdr-app (works on the shipped `main` layout):")
+    print(f"  {TAB_NEW_CMD}")
+    return 0
+
+
 def cmd_forget(args: argparse.Namespace) -> int:
     client = HcClient(session=args.session)
     ok, msg = forget_terminal(client, args.terminal)
@@ -1952,6 +1999,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_stub.add_argument("--kind", default=None, help="Fallback agent kind if labels are unavailable")
     p_stub.add_argument("--session-id", default=None, help="Fallback session id if labels are unavailable")
     p_stub.set_defaults(func=cmd_stub)
+
+    p_im = sub.add_parser("install-mod", help="Copy mods/hibernate into herdr-app as plain files and print tab.new")
+    p_im.add_argument("--dest", type=Path, default=None, help="Destination mod directory (default: ~/.config/herdr-app/mods/hibernate)")
+    p_im.set_defaults(func=cmd_install_mod)
 
     return p
 

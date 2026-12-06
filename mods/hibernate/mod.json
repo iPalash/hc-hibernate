@@ -1,12 +1,25 @@
 {
-  "place": "bottom",
-  "size": 28,
+  "place": "none",
   "title": "Hibernate",
+  "overlay": {
+    "width": 760,
+    "height": 520
+  },
   "props": {
     "interval_minutes": 15,
     "idle_minutes": 30
   },
   "palette": [
+    {
+      "title": "Open Hibernate tab",
+      "command": "tab.new",
+      "args": {
+        "name": "Hibernate",
+        "mod": "hibernate"
+      },
+      "group": "Hibernate",
+      "words": "sleep ram agents dashboard"
+    },
     {
       "title": "Hibernate focused pane",
       "command": "hibernate.hibernate_focused",

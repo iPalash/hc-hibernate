@@ -102,14 +102,14 @@ Verified against `hc 0.1.22`:
 - Emitting `\x1b]7501;state=<idle|done>:app=<app>\x1b\\` from the running stub keeps `reported: true` and `status: {app, state}` live on the terminal, so `herdr-app`'s agent list continues showing the pane with its original app icon and unread `done` indicator.
 - Emitting `\x1b]2;💤 <title>\x07` updates the terminal title to show its hibernated state and restores the original title upon wake.
 
-## Optional `herdr-app` mod
+## Optional `herdr-app` mod (Hibernate tab)
 
-`mods/hibernate/` provides:
+`mods/hibernate/` is a full-tab dashboard mod for `herdr-app` that works directly inside the shipped `main` layout without cloning or modifying layouts:
 
-- **Click-to-wake**: focusing a hibernated pane automatically wakes its stub.
-- **Auto-hibernate toggle (`auto: on/off`)**: persisted in shared state (default off), runs `hc-hibernate --idle-minutes <N> scan --apply` every `interval_minutes` via `cx.timer` with a shared lock so only one copy scans across layouts/windows. Configure `interval_minutes` (default `15`) and `idle_minutes` (default `30`) in `mod.json` `props` (or on the layout node).
-- **Status strip**: displays `💤 <count> hibernated · <MB> freed`, `auto: on/off`, last scan time & result, quick focus chips, and Hibernate / Wake all buttons.
-- **Palette & key commands**: `hibernate.hibernate_focused`, `hibernate.wake_focused`, `hibernate.wake_all`, `hibernate.scan_apply`, `hibernate.toggle_auto`.
+- **Click-to-wake (even while hidden)**: a 1-second `cx.timer` checks `focused()` while the Hibernate tab is in the background, guarded by a shared wake lock (`hc_hibernate.wake_locks`) so only one copy wakes a pane across tabs/layouts/windows.
+- **Auto-hibernate toggle (`auto: on/off`)**: persisted in shared state (default off), runs `hc-hibernate --idle-minutes <N> scan --apply` every `interval_minutes` with a shared scan lock (`hc_hibernate.scan_lock`). Configure `interval_minutes` (default `15`) and `idle_minutes` (default `30`) in `mod.json` `props` (or on `tab.new` `props`).
+- **Full-tab view**: shows the `auto` toggle with interval/idle settings, last scan time & result, total MB freed, and one row per `💤` pane (title, space/tab, hibernated time, MB freed, Focus link, and Wake button).
+- **Palette & key commands**: `Open Hibernate tab`, `hibernate.hibernate_focused`, `hibernate.wake_focused`, `hibernate.wake_all`, `hibernate.scan_apply`, `hibernate.toggle_auto`.
 
 Validate without installing:
 
@@ -117,10 +117,11 @@ Validate without installing:
 herdr-app check mods/hibernate
 ```
 
-To install manually when ready (note: `herdr-app` follows symlinks when scanning `mods/`, but macOS FSEvents only hot-reloads saves on plain files inside `~/.config/herdr-app/mods/`, and auto-docking only modifies personal layouts cloned via `layout.clone`, not the shipped `main` layout):
+Install as plain files (so macOS FSEvents hot-reloads edits) and open as a tab:
 
 ```sh
-cp -R ~/.local/share/hc-hibernate/mods/hibernate ~/.config/herdr-app/mods/hibernate
+hc-hibernate install-mod
+herdr-app do tab.new '{"name":"Hibernate","mod":"hibernate"}'
 ```
 
 Optional keybinding in `~/.config/herdr-app/keys.json`:
