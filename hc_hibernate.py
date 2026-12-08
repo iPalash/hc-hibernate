@@ -788,11 +788,19 @@ def _lsof_find_patterns_batch(pids: list[int], pattern: re.Pattern[str]) -> dict
 
 
 # Noise filters for extracting real user-typed prompts from transcripts.
-_HC_TAG_RE = re.compile(r"^\s*<hc\b[^>]*>.*?</hc>\s*$", re.DOTALL | re.IGNORECASE)
+_HC_TAG_PREFIX_RE = re.compile(r"^\s*<hc\s+from=[^>]+>", re.IGNORECASE)
+_PASTED_CONTENT_WRAP_RE = re.compile(
+    r"^\s*<pasted_content\b[^>]*>(.*?)</pasted_content[^>]*>\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
 _NOISE_TAG_PREFIX_RE = re.compile(
     r"^\s*<(?:local-command-caveat|local-command-stdout|local-command-stderr|"
     r"command-name|command-message|command-args|system-reminder|task-notification|"
     r"user-prompt-submit-hook|hc\b)[^>]*>",
+    re.IGNORECASE,
+)
+_LOCAL_CMD_TAG_ANYWHERE_RE = re.compile(
+    r"<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name)\b[^>]*>",
     re.IGNORECASE,
 )
 _SLASH_CMD_RE = re.compile(r"^/[a-zA-Z][a-zA-Z0-9:_-]*(?:\s|$)")
@@ -824,6 +832,17 @@ def unwrap_user_prompt(text: str) -> str:
     return s.strip()
 
 
+def _strip_pasted_wrapper(text: str) -> str:
+    """Unwrap one or more outer <pasted_content ...>...</pasted_content...> envelopes."""
+    s = (text or "").strip()
+    for _ in range(3):
+        m = _PASTED_CONTENT_WRAP_RE.match(s)
+        if not m:
+            break
+        s = m.group(1).strip()
+    return s
+
+
 def truncate_middle(text: str, max_chars: int = 240) -> str:
     """Collapse whitespace and truncate long text middle-out, keeping head and tail."""
     cleaned = re.sub(r"\s+", " ", text or "").strip()
@@ -837,17 +856,23 @@ def truncate_middle(text: str, max_chars: int = 240) -> str:
 
 
 def is_real_user_prompt(text: str) -> bool:
-    """Return True if text is a real user-typed prompt rather than system/command/hc noise."""
+    """Return True if text is a real user-typed prompt rather than system/command/hc-send noise."""
     s = (text or "").strip()
     if not s:
         return False
-    if _HC_TAG_RE.match(s) or _NOISE_TAG_PREFIX_RE.match(s):
+    # Check both raw and <pasted_content>-unwrapped text for <hc from="..."> agent relays.
+    inner = _strip_pasted_wrapper(s)
+    if _HC_TAG_PREFIX_RE.match(s) or _HC_TAG_PREFIX_RE.match(inner):
         return False
-    if any(s.startswith(prefix) for prefix in _NOISE_TEXT_PREFIXES):
+    if _NOISE_TAG_PREFIX_RE.match(s) or _NOISE_TAG_PREFIX_RE.match(inner):
+        return False
+    if _LOCAL_CMD_TAG_ANYWHERE_RE.search(s):
+        return False
+    if any(s.startswith(prefix) or inner.startswith(prefix) for prefix in _NOISE_TEXT_PREFIXES):
         return False
     # Skip slash commands like /exit, /compact, /model haiku (but allow filesystem paths like /tmp/foo).
-    if s.startswith("/") and "\n" not in s and len(s) < 120:
-        if _SLASH_CMD_RE.match(s) and not _FS_PATH_PREFIX_RE.match(s):
+    if inner.startswith("/") and "\n" not in inner and len(inner) < 120:
+        if _SLASH_CMD_RE.match(inner) and not _FS_PATH_PREFIX_RE.match(inner):
             return False
     return True
 
@@ -944,7 +969,7 @@ def parse_claude_transcript(
     prompt_max_chars: int = 240,
     reply_max_chars: int = 320,
 ) -> dict[str, Any]:
-    """Single-pass parse of a Claude Code session JSONL for title, last reply, and last N user prompts."""
+    """Single-pass parse of a Claude Code session JSONL for title, last reply, prompts, and /clear lineage."""
     custom_title = ""
     ai_title = ""
     summary = ""
@@ -952,6 +977,8 @@ def parse_claude_transcript(
     last_reply = ""
     last_activity_ms: int | None = None
     prompts: list[dict[str, Any]] = []
+    derived_from_ids: list[str] = []
+    has_clear = False
 
     try:
         with path.open(encoding="utf-8", errors="ignore") as fh:
@@ -970,7 +997,18 @@ def parse_claude_transcript(
                 if ts_ms is not None and (last_activity_ms is None or ts_ms > last_activity_ms):
                     last_activity_ms = ts_ms
 
-                if rec_type == "custom-title" and isinstance(obj.get("customTitle"), str):
+                if rec_type == "derived-from":
+                    sessions_list = obj.get("sessions")
+                    if isinstance(sessions_list, list):
+                        for entry in sessions_list:
+                            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]:
+                                derived_from_ids.append(entry["id"])
+                            elif isinstance(entry, str) and entry:
+                                derived_from_ids.append(entry)
+                elif rec_type == "system" and obj.get("subtype") == "local_command":
+                    if str(obj.get("commandRun") or "").strip() == "/clear":
+                        has_clear = True
+                elif rec_type == "custom-title" and isinstance(obj.get("customTitle"), str):
                     val = _clean_title(obj["customTitle"])
                     if val:
                         custom_title = val
@@ -1001,6 +1039,8 @@ def parse_claude_transcript(
                             if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
                         ]
                         text = "\n".join(parts)
+                    if "<command-name>/clear</command-name>" in text or text.strip() == "/clear":
+                        has_clear = True
                     if is_real_user_prompt(text):
                         prompts.append(
                             {
@@ -1035,6 +1075,8 @@ def parse_claude_transcript(
         "last_agent_message": last_reply or None,
         "last_user_prompts": recent_prompts,
         "last_activity_ms": last_activity_ms,
+        "derived_from_ids": derived_from_ids,
+        "has_clear": has_clear,
     }
 
 
@@ -1117,7 +1159,7 @@ def _get_cached_transcript_summary(
     except OSError:
         return empty, False
     # Bump cache key version whenever parsing logic changes so stale cached entries refresh automatically.
-    key = f"v2:{kind}:{path}"
+    key = f"v3:{kind}:{path}"
     hit = cache.get(key)
     if (
         isinstance(hit, dict)
@@ -1136,6 +1178,70 @@ def _get_cached_transcript_summary(
 
     cache[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "data": data}
     return data, True
+
+
+def resolve_claude_before_clear_summary(
+    transcript_path: Path,
+    current_summary: dict[str, Any],
+    claude_transcripts: dict[str, Path],
+    active_sids: set[str],
+    cache: dict[str, Any],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Follow Claude's derived-from lineage (or sibling fallback) when a /clear'd transcript has no prompts."""
+    if current_summary.get("last_user_prompts") or current_summary.get("last_agent_message"):
+        return None, False
+
+    any_dirty = False
+    visited: set[str] = {transcript_path.stem}
+
+    # 1. Primary: follow explicit `derived-from` session lineage (up to 5 hops for chained /clear).
+    queue = list(reversed(current_summary.get("derived_from_ids") or []))
+    hops = 0
+    while queue and hops < 5:
+        prev_sid = queue.pop(0)
+        if not prev_sid or prev_sid in visited:
+            continue
+        visited.add(prev_sid)
+        hops += 1
+        prev_path = transcript_path.parent / f"{prev_sid}.jsonl"
+        if not prev_path.is_file():
+            prev_path = claude_transcripts.get(prev_sid)
+        if not prev_path or not prev_path.is_file():
+            continue
+        prev_sum, dirty = _get_cached_transcript_summary("claude", prev_path, cache)
+        if dirty:
+            any_dirty = True
+        if prev_sum.get("last_user_prompts") or prev_sum.get("last_agent_message") or prev_sum.get("title"):
+            return prev_sum, any_dirty
+        for deeper in reversed(prev_sum.get("derived_from_ids") or []):
+            if deeper not in visited:
+                queue.append(deeper)
+
+    # 2. Secondary fallback when /clear occurred without a derived-from record: newest prior sibling in same project.
+    if current_summary.get("has_clear"):
+        try:
+            cur_mtime = transcript_path.stat().st_mtime_ns
+            siblings: list[tuple[int, Path]] = []
+            for sib in transcript_path.parent.glob("*.jsonl"):
+                if sib.stem in visited or sib.stem in active_sids:
+                    continue
+                try:
+                    st = sib.stat()
+                except OSError:
+                    continue
+                if st.st_mtime_ns <= cur_mtime and st.st_size > 0:
+                    siblings.append((st.st_mtime_ns, sib))
+            siblings.sort(key=lambda x: x[0], reverse=True)
+            for _, sib in siblings[:5]:
+                prev_sum, dirty = _get_cached_transcript_summary("claude", sib, cache)
+                if dirty:
+                    any_dirty = True
+                if prev_sum.get("last_user_prompts") or prev_sum.get("last_agent_message") or prev_sum.get("title"):
+                    return prev_sum, any_dirty
+        except OSError:
+            pass
+
+    return None, any_dirty
 
 
 def read_herdr_pane_locations(session: str) -> dict[str, dict[str, str]]:
@@ -1302,6 +1408,7 @@ def collect_sessions(
         resolved_rows.append((term, kind, hibernated, sid, cmeta))
 
     agy_titles = _batch_read_agy_titles(agy_cids, home_dir)
+    active_claude_sids = {sid for _, k, _, sid, _ in resolved_rows if k == "claude" and sid}
 
     cpath = cache_path or default_transcript_cache_path()
     cache = _load_transcript_cache(cpath)
@@ -1330,6 +1437,27 @@ def collect_sessions(
         summary, dirty = _get_cached_transcript_summary(kind, transcript_path, cache)
         if dirty:
             cache_dirty = True
+
+        before_clear = False
+        if kind == "claude" and transcript_path is not None:
+            prev_summary, fb_dirty = resolve_claude_before_clear_summary(
+                transcript_path, summary, claude_transcripts, active_claude_sids, cache
+            )
+            if fb_dirty:
+                cache_dirty = True
+            if prev_summary is not None:
+                before_clear = True
+                summary = {
+                    **summary,
+                    "title": summary.get("title") or prev_summary.get("title"),
+                    "last_agent_message": prev_summary.get("last_agent_message"),
+                    "last_user_prompts": prev_summary.get("last_user_prompts") or [],
+                    "last_activity_ms": max(
+                        summary.get("last_activity_ms") or 0,
+                        prev_summary.get("last_activity_ms") or 0,
+                    )
+                    or None,
+                }
 
         # State and idle time.
         status_ms = term.get("status_ms")
@@ -1361,6 +1489,8 @@ def collect_sessions(
             title = summary["title"]
         else:
             title = fallback_title
+        if before_clear and "(before /clear)" not in title:
+            title = f"{title} (before /clear)"
 
         # Last agent message: hc status.msg when non-empty and distinct from title, else last assistant text.
         status_msg = (status.get("msg") or "").strip() if not hibernated else ""
@@ -1388,6 +1518,7 @@ def collect_sessions(
                 "kind": kind,
                 "state": state,
                 "hibernated": hibernated,
+                "before_clear": before_clear,
                 "idle_minutes": idle_mins,
                 "title": title,
                 "last_agent_message": last_agent_msg,

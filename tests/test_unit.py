@@ -386,18 +386,23 @@ class TestSessionsParsing(unittest.TestCase):
             "/model haiku",
             "/clear",
             '<hc from="t7">automated relay</hc>',
+            '<pasted_content id="a1b2"><hc from="t12">long agent relay message</hc></pasted_content id="a1b2">',
+            '<pasted_content><hc from="t3 review">nested relay</hc></pasted_content>',
             "<local-command-caveat>local command output</local-command-caveat>",
+            "prefix <local-command-caveat>embedded caveat</local-command-caveat>",
+            "<command-name>/clear</command-name><command-message>clear</command-message>",
             "<system-reminder>do not show</system-reminder>",
             "[Request interrupted by user for tool use]",
             "This session is being continued from a previous conversation.",
         ]:
             self.assertFalse(hh.is_real_user_prompt(noisy), f"expected noise: {noisy!r}")
 
-        # Real prompts that must be kept
+        # Real prompts that must be kept (including prose talking about <hc from=...>)
         for real in [
             "Fix the cache invalidation bug in worker.py",
             "/tmp/example/report.txt summarize the errors",
             "Run the test suite and check latency",
+            'Messages from another agent arrive wrapped in <hc from="t99"> tags, please filter them.',
         ]:
             self.assertTrue(hh.is_real_user_prompt(real), f"expected real: {real!r}")
 
@@ -409,6 +414,78 @@ class TestSessionsParsing(unittest.TestCase):
 
         wrapped_hc = '<USER_REQUEST>\n<hc from="t2">ping</hc>\n</USER_REQUEST>'
         self.assertFalse(hh.is_real_user_prompt(hh.unwrap_user_prompt(wrapped_hc)))
+
+        wrapped_pasted_hc = (
+            '<USER_REQUEST>\n<pasted_content id="9f01"><hc from="t4">handoff</hc></pasted_content id="9f01">\n</USER_REQUEST>'
+        )
+        self.assertFalse(hh.is_real_user_prompt(hh.unwrap_user_prompt(wrapped_pasted_hc)))
+
+    def test_claude_post_clear_fallback_derived_from_and_sibling(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "-tmp-demo"
+            proj.mkdir(parents=True)
+
+            # Previous session with real title, reply, and prompts.
+            prev_path = proj / "sess-prev.jsonl"
+            prev_records = [
+                {"type": "ai-title", "aiTitle": "Payment Webhook Retry"},
+                {"type": "user", "timestamp": "2026-01-03T09:00:00Z", "message": {"content": "Inspect webhook retries"}},
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-01-03T09:05:00Z",
+                    "message": {"content": [{"type": "text", "text": "Added exponential backoff."}]},
+                },
+            ]
+            prev_path.write_text("\n".join(json.dumps(r) for r in prev_records) + "\n", encoding="utf-8")
+
+            # Current session right after /clear, linked via derived-from.
+            cur_path = proj / "sess-cur.jsonl"
+            cur_records = [
+                {"type": "derived-from", "sessionId": "sess-cur", "sessions": [{"id": "sess-prev", "type": "clear", "via": "clear"}]},
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "timestamp": "2026-01-03T10:00:00Z",
+                    "message": {"content": "<local-command-caveat>Caveat</local-command-caveat>"},
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-01-03T10:00:01Z",
+                    "message": {"content": "<command-name>/clear</command-name><command-message>clear</command-message>"},
+                },
+                {"type": "system", "subtype": "local_command", "commandRun": "/clear", "timestamp": "2026-01-03T10:00:02Z"},
+            ]
+            cur_path.write_text("\n".join(json.dumps(r) for r in cur_records) + "\n", encoding="utf-8")
+
+            cache: dict = {}
+            cur_sum, _ = hh._get_cached_transcript_summary("claude", cur_path, cache)
+            self.assertEqual(cur_sum["last_user_prompts"], [])
+            self.assertTrue(cur_sum["has_clear"])
+            self.assertEqual(cur_sum["derived_from_ids"], ["sess-prev"])
+
+            fb, _ = hh.resolve_claude_before_clear_summary(
+                cur_path, cur_sum, {"sess-prev": prev_path, "sess-cur": cur_path}, {"sess-cur"}, cache
+            )
+            self.assertIsNotNone(fb)
+            assert fb is not None
+            self.assertEqual(fb["title"], "Payment Webhook Retry")
+            self.assertEqual(fb["last_agent_message"], "Added exponential backoff.")
+            self.assertEqual([p["text"] for p in fb["last_user_prompts"]], ["Inspect webhook retries"])
+
+            # Secondary fallback without derived-from picks prior sibling in same project dir.
+            cur_no_link = proj / "sess-nolink.jsonl"
+            cur_no_link.write_text(
+                json.dumps({"type": "user", "timestamp": "2026-01-03T11:00:00Z", "message": {"content": "<command-name>/clear</command-name>"}})
+                + "\n",
+                encoding="utf-8",
+            )
+            nl_sum, _ = hh._get_cached_transcript_summary("claude", cur_no_link, cache)
+            fb2, _ = hh.resolve_claude_before_clear_summary(
+                cur_no_link, nl_sum, {"sess-prev": prev_path, "sess-nolink": cur_no_link}, {"sess-nolink", "sess-cur"}, cache
+            )
+            self.assertIsNotNone(fb2)
+            assert fb2 is not None
+            self.assertEqual(fb2["title"], "Payment Webhook Retry")
 
     def test_parse_claude_transcript_fixture(self):
         with tempfile.TemporaryDirectory() as td:
