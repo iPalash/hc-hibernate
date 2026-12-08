@@ -356,6 +356,204 @@ class TestInstallMod(unittest.TestCase):
             self.assertIn("herdr-app do tab.new", res.stdout)
             self.assertIn('"mod":"hibernate"', res.stdout)
 
+            # Installing agent-board copies keys.json as well as plain files.
+            dest_ab = root / "herdr-app" / "mods" / "agent-board"
+            dst_ab, copied_ab = hh.install_mod_files(dest=dest_ab, mod_name="agent-board")
+            self.assertEqual(dst_ab, dest_ab)
+            self.assertEqual(set(copied_ab), {"mod.json", "main.js", "jsconfig.json", "keys.json"})
+            for name in copied_ab:
+                self.assertTrue((dest_ab / name).is_file())
+                self.assertFalse((dest_ab / name).is_symlink())
+
+
+class TestSessionsParsing(unittest.TestCase):
+    def test_truncate_middle(self):
+        self.assertEqual(hh.truncate_middle("short   text\nhere", 40), "short text here")
+        long_text = "START_HEAD " + ("middle " * 40) + "END_TAIL"
+        out = hh.truncate_middle(long_text, 60)
+        self.assertLessEqual(len(out), 60)
+        self.assertTrue(out.startswith("START_HEAD"))
+        self.assertTrue(out.endswith("END_TAIL"))
+        self.assertIn(" … ", out)
+
+    def test_prompt_filtering_and_unwrap(self):
+        # Noise that must be skipped
+        for noisy in [
+            "",
+            "   ",
+            "/exit",
+            "/compact",
+            "/model haiku",
+            "/clear",
+            '<hc from="t7">automated relay</hc>',
+            "<local-command-caveat>local command output</local-command-caveat>",
+            "<system-reminder>do not show</system-reminder>",
+            "[Request interrupted by user for tool use]",
+            "This session is being continued from a previous conversation.",
+        ]:
+            self.assertFalse(hh.is_real_user_prompt(noisy), f"expected noise: {noisy!r}")
+
+        # Real prompts that must be kept
+        for real in [
+            "Fix the cache invalidation bug in worker.py",
+            "/tmp/example/report.txt summarize the errors",
+            "Run the test suite and check latency",
+        ]:
+            self.assertTrue(hh.is_real_user_prompt(real), f"expected real: {real!r}")
+
+        wrapped = (
+            "<USER_REQUEST>\nRefactor the retry helper\n</USER_REQUEST>\n"
+            "<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-01T00:00:00Z.\n</ADDITIONAL_METADATA>"
+        )
+        self.assertEqual(hh.unwrap_user_prompt(wrapped), "Refactor the retry helper")
+
+        wrapped_hc = '<USER_REQUEST>\n<hc from="t2">ping</hc>\n</USER_REQUEST>'
+        self.assertFalse(hh.is_real_user_prompt(hh.unwrap_user_prompt(wrapped_hc)))
+
+    def test_parse_claude_transcript_fixture(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "synthetic-claude.jsonl"
+            records = [
+                {"type": "ai-title", "aiTitle": "Auto Title"},
+                {"type": "custom-title", "customTitle": "Auth Refactor"},
+                {"type": "user", "isMeta": True, "timestamp": "2026-01-01T10:00:00Z", "message": {"content": "meta prompt"}},
+                {"type": "user", "isSidechain": True, "timestamp": "2026-01-01T10:00:01Z", "message": {"content": "sidechain"}},
+                {
+                    "type": "user",
+                    "timestamp": "2026-01-01T10:00:02Z",
+                    "message": {"content": [{"type": "tool_result", "content": "ok"}]},
+                },
+                {"type": "user", "timestamp": "2026-01-01T10:00:03Z", "message": {"content": "/compact"}},
+                {"type": "user", "timestamp": "2026-01-01T10:00:04Z", "message": {"content": '<hc from="t1">hello</hc>'}},
+                {"type": "user", "timestamp": "2026-01-01T10:01:00Z", "message": {"content": "Prompt one"}},
+                {"type": "user", "timestamp": "2026-01-01T10:02:00Z", "message": {"content": "Prompt two"}},
+                {"type": "user", "timestamp": "2026-01-01T10:03:00Z", "message": {"content": "Prompt three"}},
+                {"type": "user", "timestamp": "2026-01-01T10:04:00Z", "message": {"content": "Prompt four"}},
+                {
+                    "type": "user",
+                    "timestamp": "2026-01-01T10:05:00Z",
+                    "message": {"content": [{"type": "text", "text": "Prompt five"}]},
+                },
+                {"type": "user", "timestamp": "2026-01-01T10:06:00Z", "message": {"content": "Prompt six"}},
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-01-01T10:06:10Z",
+                    "message": {"content": [{"type": "thinking", "thinking": "internal"}]},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-01-01T10:06:20Z",
+                    "message": {"content": [{"type": "text", "text": "All auth tests pass now."}]},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-01-01T10:06:25Z",
+                    "message": {"content": [{"type": "tool_use", "name": "Bash"}]},
+                },
+                {"type": "user", "timestamp": "2026-01-01T10:07:00Z", "message": {"content": "/exit"}},
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            parsed = hh.parse_claude_transcript(p)
+            self.assertEqual(parsed["title"], "Auth Refactor")
+            self.assertEqual(parsed["last_agent_message"], "All auth tests pass now.")
+            self.assertEqual(
+                [x["text"] for x in parsed["last_user_prompts"]],
+                ["Prompt six", "Prompt five", "Prompt four", "Prompt three", "Prompt two"],
+            )
+            self.assertEqual(parsed["last_user_prompts"][0]["timestamp"], "2026-01-01T10:06:00Z")
+            self.assertIsNotNone(parsed["last_activity_ms"])
+
+    def test_parse_agy_transcript_fixture_and_mtime_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "transcript.jsonl"
+            records = [
+                {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": "2026-01-02T08:00:00Z", "content": "sys"},
+                {
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "created_at": "2026-01-02T08:01:00Z",
+                    "content": "<USER_REQUEST>\nFirst task\n</USER_REQUEST><ADDITIONAL_METADATA>t</ADDITIONAL_METADATA>",
+                },
+                {
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "created_at": "2026-01-02T08:02:00Z",
+                    "content": "<USER_REQUEST>\n/clear\n</USER_REQUEST>",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "created_at": "2026-01-02T08:02:30Z",
+                    "tool_calls": [{"name": "read_file", "args": {}}],
+                },
+                {
+                    "type": "GENERIC",
+                    "source": "MODEL",
+                    "created_at": "2026-01-02T08:02:35Z",
+                    "content": "tool output blob",
+                },
+                {
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "created_at": "2026-01-02T08:03:00Z",
+                    "content": "<USER_REQUEST>\nSecond task\n</USER_REQUEST>",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "created_at": "2026-01-02T08:04:00Z",
+                    "content": "Finished the migration cleanly.",
+                },
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            cache: dict = {}
+            data1, dirty1 = hh._get_cached_transcript_summary("agy", p, cache)
+            self.assertTrue(dirty1)
+            self.assertEqual(data1["last_agent_message"], "Finished the migration cleanly.")
+            self.assertEqual([x["text"] for x in data1["last_user_prompts"]], ["Second task", "First task"])
+
+            # Second read with unchanged mtime/size hits cache.
+            data2, dirty2 = hh._get_cached_transcript_summary("agy", p, cache)
+            self.assertFalse(dirty2)
+            self.assertEqual(data2, data1)
+
+            # Appending a new turn invalidates cache.
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "source": "MODEL",
+                            "created_at": "2026-01-02T08:05:00Z",
+                            "content": "Updated reply.",
+                        }
+                    )
+                    + "\n"
+                )
+            data3, dirty3 = hh._get_cached_transcript_summary("agy", p, cache)
+            self.assertTrue(dirty3)
+            self.assertEqual(data3["last_agent_message"], "Updated reply.")
+
+    def test_read_git_branch_and_worktree(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/feat/sample-branch\n", encoding="utf-8")
+            sub = repo / "src" / "pkg"
+            sub.mkdir(parents=True)
+            self.assertEqual(hh.read_git_branch(str(sub)), "feat/sample-branch")
+
+            # Linked worktree (.git file pointing to gitdir)
+            wt_gitdir = Path(td) / "gitdir-wt"
+            wt_gitdir.mkdir()
+            (wt_gitdir / "HEAD").write_text("ref: refs/heads/fix/worktree-test\n", encoding="utf-8")
+            wt = Path(td) / "wt"
+            wt.mkdir()
+            (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+            self.assertEqual(hh.read_git_branch(str(wt)), "fix/worktree-test")
+
 
 class TestProcessTreeAndGuards(unittest.TestCase):
     def test_idle_mcp_children_allowed_and_rss_summed(self):

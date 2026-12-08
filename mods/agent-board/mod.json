@@ -1,0 +1,35 @@
+{
+  "place": "none",
+  "title": "Agents",
+  "overlay": {
+    "kind": "popup",
+    "at": "top",
+    "offset": 40,
+    "width": 720,
+    "height": 0.78
+  },
+  "props": {
+    "refresh_seconds": 10
+  },
+  "palette": [
+    {
+      "title": "Open Agents board",
+      "command": "tab.new",
+      "args": {
+        "name": "Agents",
+        "mod": "agent-board"
+      },
+      "group": "Agents",
+      "words": "sessions board status list"
+    },
+    {
+      "title": "Search agent sessions (Cmd-K)",
+      "command": "mod.open",
+      "args": {
+        "name": "agent-board"
+      },
+      "group": "Agents",
+      "words": "search find sessions prompts cmd-k"
+    }
+  ]
+}

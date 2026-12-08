@@ -36,6 +36,9 @@ hc-hibernate status
 hc-hibernate status
 hc-hibernate status --json
 
+# Read-only session summaries (title, last agent reply, last 5 user prompts, git branch, cached by mtime)
+hc-hibernate sessions --json
+
 # Dry-run scan (default); prints what would be hibernated
 hc-hibernate scan
 hc-hibernate scan --idle-minutes 45
@@ -122,6 +125,26 @@ Install as plain files (so macOS FSEvents hot-reloads edits) and open as a tab:
 ```sh
 hc-hibernate install-mod
 herdr-app do tab.new '{"name":"Hibernate","mod":"hibernate"}'
+```
+
+## Optional `herdr-app` mod (Agents board + Cmd-K session search)
+
+`mods/agent-board/` provides both an **Agents** board tab and a **Cmd-K** fuzzy session search overlay powered by `hc-hibernate sessions --json`:
+
+- **Agents tab**: one card per agent (live and `💤` hibernated), sorted by most recent activity, with status dot, session title, `space · tab`, branch, last agent reply (2 lines), last user prompt (1 line), relative activity time, state/space filter chips, and click-to-focus (auto-wakes `💤` panes via `mods/hibernate`). Refreshes every 10 s and immediately when the tab becomes visible.
+- **Cmd-K search overlay**: fuzzy searches across title, last agent reply, last 5 user prompts, `space · tab`, and `cwd`/branch; ranks by match quality then recency; displays the matched field with highlighted text (`↑/↓`, `Enter` to focus, `Esc` to close).
+
+Validate without installing:
+
+```sh
+herdr-app check mods/agent-board
+```
+
+Install as plain files, merge `mods/agent-board/keys.json` (`"cmd-k": "mod.open:agent-board"` under `"global"`) into `~/.config/herdr-app/keys.json`, and open the tab:
+
+```sh
+hc-hibernate install-mod --mod agent-board
+herdr-app do tab.new '{"name":"Agents","mod":"agent-board"}'
 ```
 
 Optional keybinding in `~/.config/herdr-app/keys.json`:
