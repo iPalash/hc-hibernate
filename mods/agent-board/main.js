@@ -3,9 +3,9 @@
 //   most recent activity, with state/space filter chips, 2-line last agent reply,
 //   1-line last user prompt, relative time, and click-to-focus (auto-wakes 💤 panes).
 // - Overlay mode (`props().overlay`, opened via Cmd-K / `mod.open:agent-board`):
-//   fuzzy search across title, last agent reply, last 5 user prompts, space/tab,
-//   and cwd/branch, ranked by match quality then recency, with matched-field badges
-//   and highlighted snippets.
+//   search across work refs (PRs, branches, FM IDs), title, last agent reply,
+//   last 5 user prompts, space/tab, and cwd/branch, ranked by match quality
+//   then recency, with matched-field badges and highlighted snippets.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -23,6 +23,7 @@ import {
   theme,
   window,
 } from "herdr";
+import { rankSessions, topWorkRefs } from "./search.js";
 
 const SHARED_CACHE_KEY = "hc_hibernate.sessions_cache";
 const DEFAULT_REFRESH_MS = 10_000;
@@ -83,151 +84,6 @@ function statusDot(t, item) {
     .rounded(4)
     .when(item.state === "idle", (el) => el.border_1().border_color(c))
     .when(item.state !== "idle", (el) => el.bg(c));
-}
-
-// Score one token against one text field. Returns { score, ranges: [[start, end], ...] } or null.
-function matchToken(text, token) {
-  if (!text || !token) return null;
-  const low = text.toLowerCase();
-  const q = token.toLowerCase();
-
-  // 1. Exact contiguous substring match (highest quality).
-  const idx = low.indexOf(q);
-  if (idx >= 0) {
-    const atBoundary = idx === 0 || /[\s/_.:-]/.test(low[idx - 1]);
-    const exactStart = idx === 0;
-    const score = 100 + (exactStart ? 35 : atBoundary ? 20 : 0) - Math.min(25, Math.floor(idx / 8));
-    return { score, ranges: [[idx, idx + q.length]] };
-  }
-
-  // 2. Fuzzy subsequence match with bonuses for consecutive runs and word boundaries.
-  let qi = 0;
-  const positions = [];
-  for (let i = 0; i < low.length && qi < q.length; i++) {
-    if (low[i] === q[qi]) {
-      positions.push(i);
-      qi++;
-    }
-  }
-  if (qi < q.length) return null;
-
-  let score = 40;
-  let streak = 0;
-  for (let k = 0; k < positions.length; k++) {
-    const pos = positions[k];
-    if (k > 0 && pos === positions[k - 1] + 1) {
-      streak++;
-      score += 8 + Math.min(12, streak * 2);
-    } else {
-      streak = 0;
-    }
-    if (pos === 0 || /[\s/_.:-]/.test(low[pos - 1])) score += 10;
-  }
-  const span = positions[positions.length - 1] - positions[0] + 1;
-  score -= Math.min(30, Math.floor((span - q.length) / 2));
-
-  // Merge adjacent positions into [start, end] highlight spans.
-  const ranges = [];
-  for (const pos of positions) {
-    const prev = ranges[ranges.length - 1];
-    if (prev && prev[1] === pos) prev[1] = pos + 1;
-    else ranges.push([pos, pos + 1]);
-  }
-  return { score: Math.max(5, score), ranges };
-}
-
-function mergeRanges(ranges) {
-  if (!ranges.length) return [];
-  const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
-  const merged = [[sorted[0][0], sorted[0][1]]];
-  for (let i = 1; i < sorted.length; i++) {
-    const [s, e] = sorted[i];
-    const last = merged[merged.length - 1];
-    if (s <= last[1]) last[1] = Math.max(last[1], e);
-    else merged.push([s, e]);
-  }
-  return merged;
-}
-
-function sessionFields(item) {
-  const fields = [];
-  if (item.title) fields.push({ key: "title", label: "title", text: item.title, weight: 1.5 });
-  const prompts = Array.isArray(item.last_user_prompts) ? item.last_user_prompts : [];
-  for (let i = 0; i < Math.min(5, prompts.length); i++) {
-    const txt = prompts[i]?.text;
-    if (txt) {
-      fields.push({
-        key: `prompt_${i}`,
-        label: i === 0 ? "last prompt" : `prompt #${i + 1}`,
-        text: txt,
-        weight: 1.25 - i * 0.05,
-      });
-    }
-  }
-  if (item.last_agent_message) {
-    fields.push({ key: "reply", label: "last reply", text: item.last_agent_message, weight: 1.1 });
-  }
-  const where = [item.space, item.tab].filter(Boolean).join(" · ");
-  if (where) fields.push({ key: "where", label: "space · tab", text: where, weight: 1.0 });
-  if (item.branch) fields.push({ key: "branch", label: "branch", text: item.branch, weight: 0.95 });
-  if (item.cwd) fields.push({ key: "cwd", label: "cwd", text: item.cwd, weight: 0.8 });
-  return fields;
-}
-
-function scoreSession(item, query) {
-  const q = query.trim();
-  if (!q) {
-    return { item, score: 0, matchedField: null, matchedText: "", ranges: [] };
-  }
-  const tokens = q.split(/\s+/).filter(Boolean);
-  const fields = sessionFields(item);
-  const fieldHits = new Map();
-  let totalScore = 0;
-
-  for (const tok of tokens) {
-    let best = null;
-    for (const f of fields) {
-      const m = matchToken(f.text, tok);
-      if (!m) continue;
-      const weighted = m.score * f.weight;
-      if (!best || weighted > best.weighted) {
-        best = { field: f, weighted, ranges: m.ranges };
-      }
-    }
-    if (!best) return null; // Every query token must match at least one field.
-    totalScore += best.weighted;
-    const prev = fieldHits.get(best.field.key) ?? { field: best.field, score: 0, ranges: [] };
-    prev.score += best.weighted;
-    prev.ranges.push(...best.ranges);
-    fieldHits.set(best.field.key, prev);
-  }
-
-  // Extra boost when the full multi-word query appears contiguously in one field.
-  if (tokens.length > 1) {
-    for (const f of fields) {
-      const m = matchToken(f.text, q);
-      if (m && m.ranges.length === 1) {
-        totalScore += 50 * f.weight;
-        const prev = fieldHits.get(f.key) ?? { field: f, score: 0, ranges: [] };
-        prev.score += 50 * f.weight;
-        prev.ranges.push(...m.ranges);
-        fieldHits.set(f.key, prev);
-        break;
-      }
-    }
-  }
-
-  let top = null;
-  for (const hit of fieldHits.values()) {
-    if (!top || hit.score > top.score) top = hit;
-  }
-  return {
-    item,
-    score: Math.round(totalScore),
-    matchedField: top?.field?.label ?? null,
-    matchedText: top?.field?.text ?? "",
-    ranges: mergeRanges(top?.ranges ?? []),
-  };
 }
 
 // Render a single-line snippet centered around the first match with accent highlights.
@@ -296,7 +152,7 @@ export default class AgentBoard extends View {
     this.handle = cx.focus_handle();
     if (this.isOverlay) {
       this.input = InputState.new({
-        placeholder: "Search title, last reply, last 5 prompts, branch, space…",
+        placeholder: "Search PRs, branches, FM IDs, title, prompts, reply…",
       });
       this.input.on("change", (_e, cx) => {
         this.query = this.input.value();
@@ -389,26 +245,7 @@ export default class AgentBoard extends View {
   }
 
   searchResults() {
-    const q = this.query.trim();
-    if (!q) {
-      return this.sessions.map((item) => ({
-        item,
-        score: 0,
-        matchedField: null,
-        matchedText: "",
-        ranges: [],
-      }));
-    }
-    const scored = [];
-    for (const item of this.sessions) {
-      const hit = scoreSession(item, q);
-      if (hit) scored.push(hit);
-    }
-    scored.sort(
-      (a, b) =>
-        b.score - a.score || (b.item.last_activity_ms ?? 0) - (a.item.last_activity_ms ?? 0),
-    );
-    return scored;
+    return rankSessions(this.sessions, this.query);
   }
 
   pickSelected(_cx) {
@@ -426,9 +263,9 @@ export default class AgentBoard extends View {
       this.at = 0;
     }
 
-    const ROW_H = 68;
+    const ROW_H = 78;
     const total = results.length * ROW_H;
-    const height = Math.min(460, Math.max(ROW_H, this.listHeight ?? 420));
+    const height = Math.min(468, Math.max(ROW_H, this.listHeight ?? 420));
     const fixed = total > height;
     const maxScroll = Math.max(0, total - height);
     this.scroll = Math.max(0, Math.min(this.scroll, maxScroll));
@@ -443,6 +280,7 @@ export default class AgentBoard extends View {
       const { item, matchedField, matchedText, ranges } = hit;
       const selected = idx === this.at;
       const where = [item.space, item.tab].filter(Boolean).join(" · ") || item.address;
+      const workRefsLine = topWorkRefs(item, 2).join(" · ");
       const fallbackSub =
         item.last_agent_message || item.last_user_prompts?.[0]?.text || item.branch || item.cwd || "";
 
@@ -450,8 +288,8 @@ export default class AgentBoard extends View {
         .id(`ab-res-${item.address}`)
         .h(ROW_H - 4)
         .px(12)
-        .py(8)
-        .gap(4)
+        .py(7)
+        .gap(3)
         .rounded(8)
         .cursor_pointer()
         .when(selected, (d) => d.bg(t.selected).border_1().border_color(t.accent))
@@ -495,6 +333,17 @@ export default class AgentBoard extends View {
                 .child(relativeAgo(item.last_activity_ms)),
             ),
         )
+        .when(Boolean(workRefsLine), (d) =>
+          d.child(
+            div()
+              .w_full()
+              .min_w(0)
+              .truncate()
+              .text_size(11)
+              .text_color(item.refs_newer_than_title ? t.accent : t.muted)
+              .child(workRefsLine),
+          ),
+        )
         .child(
           h_flex()
             .gap(8)
@@ -513,7 +362,7 @@ export default class AgentBoard extends View {
                   .child(fallbackSub),
               ),
             )
-            .when(Boolean(item.branch), (d) =>
+            .when(Boolean(item.branch && !workRefsLine), (d) =>
               d.child(
                 div()
                   .flex_none()
@@ -706,6 +555,7 @@ export default class AgentBoard extends View {
 
     const card = (item) => {
       const where = [item.space, item.tab].filter(Boolean).join(" · ") || item.address;
+      const workRefsLine = topWorkRefs(item, 2).join(" · ");
       const lastPrompt = item.last_user_prompts?.[0]?.text || "";
       const agentReply = item.last_agent_message || "";
 
@@ -756,6 +606,18 @@ export default class AgentBoard extends View {
                 .text_color(t.dim)
                 .child(relativeAgo(item.last_activity_ms)),
             ),
+        )
+        // Row 1b: top 1-2 active work refs under title (highlighted when newer than title)
+        .when(Boolean(workRefsLine), (el) =>
+          el.child(
+            div()
+              .w_full()
+              .min_w(0)
+              .truncate()
+              .text_size(11.5)
+              .text_color(item.refs_newer_than_title ? t.accent : t.muted)
+              .child(workRefsLine),
+          ),
         )
         // Row 2: space · tab · branch · address
         .child(

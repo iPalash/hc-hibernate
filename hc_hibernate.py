@@ -962,27 +962,747 @@ def _save_transcript_cache(cache_path: Path, cache: dict[str, Any]) -> None:
         pass
 
 
-def parse_claude_transcript(
+# Work-ref extraction regexes (PRs, branches, worktrees, FM/Linear issue IDs).
+_GH_PR_URL_RE = re.compile(r"https?://github\.com/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)/pull/(\d+)\b")
+_OWNER_REPO_PR_RE = re.compile(r"(?<![a-zA-Z0-9_./\\-])([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)#(\d+)\b")
+_SHORT_REPO_PR_RE = re.compile(r"(?<![a-zA-Z0-9_./\\-])([a-zA-Z][a-zA-Z0-9_-]{2,})#(\d+)\b")
+_SHORT_REPO_STOPWORDS = frozenset(
+    {
+        "pr",
+        "prs",
+        "issue",
+        "issues",
+        "step",
+        "steps",
+        "line",
+        "lines",
+        "tab",
+        "tabs",
+        "pane",
+        "panes",
+        "item",
+        "items",
+        "task",
+        "tasks",
+        "turn",
+        "turns",
+        "case",
+        "cases",
+        "run",
+        "runs",
+        "test",
+        "tests",
+        "commit",
+        "commits",
+        "http",
+        "https",
+        "file",
+        "files",
+        "section",
+        "row",
+        "col",
+        "part",
+        "phase",
+        "node",
+        "port",
+        "pid",
+        "ref",
+        "refs",
+        "tag",
+        "tags",
+        "sha",
+        "hex",
+        "rgb",
+        "color",
+        "err",
+        "error",
+        "code",
+        "exit",
+        "status",
+    }
+)
+_GH_PR_CREATE_CMD_RE = re.compile(r"(?:^|\s)gh\s+pr\s+create\b")
+_GH_PR_WRITE_SUBCMDS = frozenset(
+    {"merge", "checks", "comment", "edit", "ready", "review", "update-branch", "close", "reopen"}
+)
+_GH_PR_WRITE_CMD_RE = re.compile(
+    r"(?:^|\s)gh\s+pr\s+(?:merge|checks|comment|edit|ready|review|update-branch|close|reopen)\b"
+)
+_GH_PR_LIST_CMD_RE = re.compile(r"(?:^|\s)gh\s+(?:pr\s+list|issue\s+list|search\s+prs|api\s+\S*pulls)\b")
+_GH_CREATING_PR_RE = re.compile(r"Creating pull request for\s+([^\s]+)\s+into\b")
+_GIT_C_DIR_RE = re.compile(r"(?:^|\s)git\s+-C\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))")
+_GIT_PUSH_OUT_RE = re.compile(
+    r"(?:\*\s+\[new branch\]|[0-9a-f]{7,}\.\.\.?[0-9a-f]{7,})\s+\S+\s*->\s*([a-zA-Z0-9._/-]+)"
+)
+_GIT_COMMIT_OUT_RE = re.compile(r"^\[([a-zA-Z0-9._/-]+)\s+[0-9a-f]{7,}\]\s+(.+)$", re.MULTILINE)
+_FM_BRANCH_RE = re.compile(r"(?<![a-zA-Z0-9])(fm-\d{1,6})\b", re.IGNORECASE)
+_ISSUE_ID_RE = re.compile(r"\b([A-Z]{2,5})-(\d{1,6})\b")
+_VALID_BRANCH_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._/-]*$")
+_SHELL_SEG_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
+_HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+_ISSUE_PREFIX_DENY = frozenset(
+    {
+        "UTF",
+        "ISO",
+        "SHA",
+        "MD",
+        "HTTP",
+        "HTTPS",
+        "TLS",
+        "SSL",
+        "TCP",
+        "UDP",
+        "ARM",
+        "AMD",
+        "SSE",
+        "CPU",
+        "GPU",
+        "RAM",
+        "URL",
+        "URI",
+        "API",
+        "CLI",
+        "SDK",
+        "MCP",
+        "PR",
+        "GH",
+        "ID",
+        "OK",
+        "ERR",
+        "MAX",
+        "MIN",
+        "EC",
+        "GPT",
+        "EXIT",
+        "CODE",
+        "NODE",
+        "GO",
+        "PY",
+        "JS",
+        "TS",
+        "UI",
+        "UX",
+        "DB",
+        "SQL",
+        "RPC",
+        "IPC",
+        "TTY",
+        "PTY",
+        "OSC",
+        "CSI",
+        "RFC",
+        "CVE",
+        "OS",
+        "OSX",
+        "MAC",
+        "WIN",
+        "LIN",
+        "GCP",
+        "AWS",
+        "IAM",
+        "PAM",
+        "OOM",
+        "PID",
+        "GID",
+        "UID",
+        "EOF",
+        "SIG",
+        "INT",
+        "TERM",
+        "KILL",
+        "HUP",
+        "TTL",
+        "RPM",
+        "QPS",
+        "SLA",
+        "SLO",
+        "LCP",
+        "CWV",
+        "RCA",
+        "TRD",
+        "PRD",
+        "ADR",
+        "KB",
+        "JSON",
+        "YAML",
+        "TOML",
+        "HTML",
+        "CSS",
+        "SVG",
+        "PNG",
+        "JPG",
+        "PDF",
+        "CSV",
+        "TAR",
+        "ZIP",
+        "SSH",
+        "DNS",
+        "VPN",
+        "JWT",
+        "RBAC",
+        "SAML",
+        "OIDC",
+        "CORS",
+        "CSRF",
+        "XSS",
+        "WAL",
+        "FTS",
+    }
+)
+_TRIVIAL_BRANCHES = frozenset(
+    {
+        "main",
+        "master",
+        "head",
+        "origin",
+        "upstream",
+        "develop",
+        "origin/main",
+        "origin/master",
+        "origin/head",
+        "upstream/main",
+        "upstream/master",
+    }
+)
+_PR_ROLE_RANK = {"mentioned": 1, "pushed": 2, "created": 3}
+_BRANCH_ROLE_RANK = {"checked_out": 1, "created": 2, "pushed": 3}
+
+
+def _short_repo_name(repo: str) -> str:
+    return repo.rsplit("/", 1)[-1] if "/" in repo else repo
+
+
+def _is_valid_branch_name(name: str) -> bool:
+    if not name or len(name) > 120:
+        return False
+    low = name.lower()
+    if low in _TRIVIAL_BRANCHES or low.startswith(("origin/", "upstream/", "refs/")):
+        return False
+    if ".." in name or "//" in name or name.endswith((".", "/")):
+        return False
+    return bool(_VALID_BRANCH_RE.match(name))
+
+
+def _clean_worktree_path(wt: str | None) -> str | None:
+    if not wt:
+        return None
+    clean = wt.strip().strip("'\"")
+    if not clean or clean.startswith(("-", "$", "origin/", "upstream/")) or clean in ("HEAD", "main", "master"):
+        return None
+    if not (clean.startswith(("/", "./", "../", "~")) or "/" in clean):
+        return None
+    return clean
+
+
+def _strip_heredocs(cmd: str) -> str:
+    """Drop heredoc bodies so embedded prose/markdown/scripts aren't parsed as shell commands."""
+    if "<<" not in cmd:
+        return cmd
+    lines = cmd.splitlines()
+    out: list[str] = []
+    delimiter: str | None = None
+    for line in lines:
+        if delimiter is not None:
+            if line.strip() == delimiter:
+                delimiter = None
+            continue
+        out.append(line)
+        m = _HEREDOC_START_RE.search(line)
+        if m:
+            delimiter = m.group(1)
+    return "\n".join(out)
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    stripped = _strip_heredocs(cmd)
+    return [seg.strip() for seg in _SHELL_SEG_SPLIT_RE.split(stripped) if seg.strip()]
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        tokens = seg.split()
+    # Skip leading env / VAR=val prefixes.
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "env":
+            i += 1
+            continue
+        if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
+            i += 1
+            continue
+        break
+    return tokens[i:]
+
+
+def _extract_git_c_dir(cmd: str) -> str | None:
+    m = _GIT_C_DIR_RE.search(cmd)
+    if not m:
+        return None
+    return _clean_worktree_path(m.group(1) or m.group(2) or m.group(3))
+
+
+def _parse_git_segment(tokens: list[str]) -> tuple[str | None, str | None, list[str]]:
+    """Return (subcmd, git_dir, rest_tokens) for a `git ...` command segment."""
+    if not tokens or tokens[0] != "git":
+        return None, None, []
+    git_dir: str | None = None
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-C" and i + 1 < len(tokens):
+            git_dir = _clean_worktree_path(tokens[i + 1])
+            i += 2
+            continue
+        if tok in ("-c", "--git-dir", "--work-tree", "--namespace") and i + 1 < len(tokens):
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok, git_dir, tokens[i + 1 :]
+    return None, git_dir, []
+
+
+def _extract_push_branch_from_tokens(tokens: list[str]) -> str | None:
+    """Parse pushed branch name from tokens following `git push`."""
+    positional: list[str] = []
+    skip_next = False
+    value_flags = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in value_flags:
+            skip_next = True
+            continue
+        if ">" in tok or "<" in tok:
+            continue
+        if tok == "--delete" or tok == "-d":
+            return None
+        if tok.startswith("-"):
+            continue
+        positional.append(tok)
+    if len(positional) < 2:
+        return None
+    refspec = positional[1]
+    if ":" in refspec:
+        _, dst = refspec.split(":", 1)
+        branch = dst.strip()
+    else:
+        branch = refspec.strip()
+    branch = branch.removeprefix("refs/heads/").lstrip("+")
+    return branch if _is_valid_branch_name(branch) else None
+
+
+def _parse_gh_pr_write(tokens: list[str]) -> tuple[str | None, str | None, int | None, list[str]]:
+    """Parse `gh pr <write-subcmd>` tokens -> (subcmd, explicit_repo, pr_num, urls)."""
+    if len(tokens) < 3 or tokens[0] != "gh" or tokens[1] != "pr":
+        return None, None, None, []
+    subcmd = tokens[2]
+    if subcmd not in _GH_PR_WRITE_SUBCMDS:
+        return None, None, None, []
+    explicit_repo: str | None = None
+    pr_num: int | None = None
+    urls: list[str] = []
+    value_flags = {
+        "-R",
+        "--repo",
+        "-b",
+        "--body",
+        "-F",
+        "--body-file",
+        "-t",
+        "--title",
+        "-B",
+        "--base",
+        "--add-label",
+        "--remove-label",
+        "--add-reviewer",
+        "--remove-reviewer",
+        "--add-assignee",
+        "--remove-assignee",
+        "--milestone",
+        "--subject",
+        "--author-email",
+        "--match-head-commit",
+        "-i",
+        "--interval",
+        "--jq",
+        "--json",
+        "-q",
+        "--template",
+    }
+    i = 3
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-R", "--repo") and i + 1 < len(tokens):
+            if "/" in tokens[i + 1]:
+                explicit_repo = tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith(("--repo=", "-R=")):
+            val = tok.split("=", 1)[1]
+            if "/" in val:
+                explicit_repo = val
+            i += 1
+            continue
+        if tok in value_flags and i + 1 < len(tokens):
+            i += 2
+            continue
+        if ">" in tok or "<" in tok:
+            i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if _GH_PR_URL_RE.search(tok):
+            urls.append(tok)
+        elif pr_num is None and tok.isdigit() and 1 <= len(tok) <= 6:
+            pr_num = int(tok)
+        i += 1
+    return subcmd, explicit_repo, pr_num, urls
+
+
+class WorkRefsTracker:
+    """Tracks PRs (created/pushed/mentioned), branches/worktrees, and FM/Linear IDs incrementally."""
+
+    def __init__(self, state: dict[str, Any] | None = None) -> None:
+        st = state or {}
+        self.prs: dict[str, dict[str, Any]] = dict(st.get("prs") or {})
+        self.branches: dict[str, dict[str, Any]] = dict(st.get("branches") or {})
+        self.fm: dict[str, int] = dict(st.get("fm") or {})
+        self.branch_to_pr: dict[str, str] = dict(st.get("branch_to_pr") or {})
+        self.last_repo: str | None = st.get("last_repo")
+
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "prs": self.prs,
+            "branches": self.branches,
+            "fm": self.fm,
+            "branch_to_pr": self.branch_to_pr,
+            "last_repo": self.last_repo,
+        }
+
+    def _record_pr(self, repo: str, number: int, role: str, ts_ms: int | None, url: str | None = None) -> str:
+        if "/" in repo:
+            self.last_repo = repo
+        short = _short_repo_name(repo)
+        # Merge repo-less short match with an existing full owner/repo entry for the same PR number.
+        key = f"{repo.lower()}#{number}"
+        if "/" not in repo:
+            for existing_key, existing in self.prs.items():
+                if existing.get("number") == number and existing.get("short_repo", "").lower() == short.lower():
+                    key = existing_key
+                    repo = existing["repo"]
+                    url = existing.get("url") or url
+                    break
+        else:
+            # Upgrade an earlier short-repo entry if we now know the full owner/repo.
+            short_key = f"{short.lower()}#{number}"
+            if short_key in self.prs and short_key != key:
+                old = self.prs.pop(short_key)
+                if _PR_ROLE_RANK.get(old.get("role", "mentioned"), 1) > _PR_ROLE_RANK.get(role, 1):
+                    role = old["role"]
+                if not ts_ms or (old.get("ts_ms") or 0) > ts_ms:
+                    ts_ms = old.get("ts_ms")
+
+        final_url = url or (f"https://github.com/{repo}/pull/{number}" if "/" in repo else None)
+        cur = self.prs.get(key)
+        if cur is None:
+            self.prs[key] = {
+                "repo": repo,
+                "short_repo": short,
+                "number": number,
+                "url": final_url,
+                "role": role,
+                "ts_ms": ts_ms or 0,
+            }
+        else:
+            if _PR_ROLE_RANK.get(role, 1) > _PR_ROLE_RANK.get(cur.get("role", "mentioned"), 1):
+                cur["role"] = role
+            if ts_ms and ts_ms > (cur.get("ts_ms") or 0):
+                cur["ts_ms"] = ts_ms
+            if final_url and not cur.get("url"):
+                cur["url"] = final_url
+        return key
+
+    def _record_branch(self, name: str, role: str, ts_ms: int | None, worktree: str | None = None) -> None:
+        clean = (name or "").strip().strip("'\"")
+        if not _is_valid_branch_name(clean):
+            return
+        clean_wt = _clean_worktree_path(worktree)
+        cur = self.branches.get(clean)
+        if cur is None:
+            self.branches[clean] = {
+                "name": clean,
+                "worktree": clean_wt,
+                "role": role,
+                "ts_ms": ts_ms or 0,
+            }
+        else:
+            if _BRANCH_ROLE_RANK.get(role, 1) > _BRANCH_ROLE_RANK.get(cur.get("role", "checked_out"), 1):
+                cur["role"] = role
+            if clean_wt and not cur.get("worktree"):
+                cur["worktree"] = clean_wt
+            if ts_ms and ts_ms > (cur.get("ts_ms") or 0):
+                cur["ts_ms"] = ts_ms
+
+        # Extract FM/Linear IDs directly from branch names (e.g. fm-42/fix-auth).
+        self._extract_fm_from_text(clean, ts_ms, allow_lowercase_fm=True)
+
+        # If this branch was pushed and is linked to a PR, promote that PR to at least `pushed`.
+        if role == "pushed" and clean in self.branch_to_pr:
+            pr_key = self.branch_to_pr[clean]
+            if pr_key in self.prs and _PR_ROLE_RANK.get(self.prs[pr_key]["role"], 1) < _PR_ROLE_RANK["pushed"]:
+                self.prs[pr_key]["role"] = "pushed"
+                if ts_ms and ts_ms > (self.prs[pr_key].get("ts_ms") or 0):
+                    self.prs[pr_key]["ts_ms"] = ts_ms
+
+    def _extract_fm_from_text(self, text: str, ts_ms: int | None, *, allow_lowercase_fm: bool = False) -> None:
+        if not text:
+            return
+        if allow_lowercase_fm:
+            for m in _FM_BRANCH_RE.finditer(text):
+                fid = m.group(1).upper()
+                if (ts_ms or 0) >= self.fm.get(fid, -1):
+                    self.fm[fid] = ts_ms or self.fm.get(fid, 0)
+        for m in _ISSUE_ID_RE.finditer(text):
+            prefix, num = m.group(1), m.group(2)
+            if prefix in _ISSUE_PREFIX_DENY:
+                continue
+            fid = f"{prefix}-{num}"
+            if (ts_ms or 0) >= self.fm.get(fid, -1):
+                self.fm[fid] = ts_ms or self.fm.get(fid, 0)
+
+    def observe_text(self, text: str, ts_ms: int | None) -> None:
+        """Scan user prompt or assistant text for mentioned PR refs."""
+        if not text:
+            return
+        seen_in_block: set[tuple[str, int]] = set()
+        for m in _GH_PR_URL_RE.finditer(text):
+            repo, num = m.group(1), int(m.group(2))
+            seen_in_block.add((repo.lower(), num))
+            self._record_pr(repo, num, "mentioned", ts_ms, url=m.group(0))
+        for m in _OWNER_REPO_PR_RE.finditer(text):
+            repo, num = m.group(1), int(m.group(2))
+            if (repo.lower(), num) not in seen_in_block:
+                seen_in_block.add((repo.lower(), num))
+                self._record_pr(repo, num, "mentioned", ts_ms)
+        # Skip short-repo mentions if this looks like a large list/table (>= 5 PR refs already).
+        if len(seen_in_block) < 5:
+            for m in _SHORT_REPO_PR_RE.finditer(text):
+                repo, num = m.group(1), int(m.group(2))
+                if repo.lower() in _SHORT_REPO_STOPWORDS:
+                    continue
+                if any(n == num and _short_repo_name(r) == repo.lower() for r, n in seen_in_block):
+                    continue
+                self._record_pr(repo, num, "mentioned", ts_ms)
+
+    def observe_shell_command(self, cmd: str, ts_ms: int | None) -> None:
+        """Scan a Bash / run_command invocation for branches, worktrees, commits, and PR actions."""
+        if not cmd:
+            return
+        for seg in _split_shell_segments(cmd):
+            tokens = _tokenize_segment(seg)
+            if not tokens:
+                continue
+
+            if tokens[0] == "git":
+                subcmd, git_dir, rest = _parse_git_segment(tokens)
+                if subcmd == "worktree" and rest and rest[0] == "add":
+                    # Support both `git worktree add -b <br> <path>` and `git worktree add <path> -b <br>`.
+                    wt_branch: str | None = None
+                    wt_path: str | None = None
+                    i = 1
+                    while i < len(rest):
+                        tok = rest[i]
+                        if tok in ("-b", "-B") and i + 1 < len(rest):
+                            wt_branch = rest[i + 1]
+                            i += 2
+                            continue
+                        if tok.startswith("-"):
+                            i += 1
+                            continue
+                        if wt_path is None:
+                            wt_path = _clean_worktree_path(tok)
+                        i += 1
+                    if wt_branch:
+                        self._record_branch(wt_branch, "created", ts_ms, worktree=wt_path or git_dir)
+                elif subcmd in ("checkout", "switch"):
+                    for i, tok in enumerate(rest):
+                        if tok in ("-b", "-B", "-c", "-C") and i + 1 < len(rest):
+                            self._record_branch(rest[i + 1], "created", ts_ms, worktree=git_dir)
+                            break
+                elif subcmd == "push":
+                    br = _extract_push_branch_from_tokens(rest)
+                    if br:
+                        self._record_branch(br, "pushed", ts_ms, worktree=git_dir)
+                elif subcmd == "commit":
+                    for i, tok in enumerate(rest):
+                        if tok in ("-m", "--message") and i + 1 < len(rest):
+                            self._extract_fm_from_text(rest[i + 1], ts_ms, allow_lowercase_fm=True)
+                continue
+
+            if tokens[0] == "gh" and len(tokens) >= 3 and tokens[1] == "pr":
+                if tokens[2] == "create":
+                    self._extract_fm_from_text(seg, ts_ms, allow_lowercase_fm=True)
+                elif tokens[2] in _GH_PR_WRITE_SUBCMDS:
+                    _, explicit_repo, pr_num, urls = _parse_gh_pr_write(tokens)
+                    url_hit = False
+                    for u in urls:
+                        for m in _GH_PR_URL_RE.finditer(u):
+                            self._record_pr(m.group(1), int(m.group(2)), "pushed", ts_ms, url=m.group(0))
+                            url_hit = True
+                    repo = explicit_repo or self.last_repo
+                    if not url_hit and repo and pr_num is not None:
+                        self._record_pr(repo, pr_num, "pushed", ts_ms)
+
+    def observe_shell_output(self, cmd: str | None, output: str, ts_ms: int | None) -> None:
+        """Scan tool output paired with its shell command to classify PR roles and pushed branches."""
+        if not output:
+            return
+        cmd_str = _strip_heredocs(cmd or "")
+        git_dir = _extract_git_c_dir(cmd_str)
+
+        is_pr_create = bool(_GH_PR_CREATE_CMD_RE.search(cmd_str))
+        is_pr_write = bool(_GH_PR_WRITE_CMD_RE.search(cmd_str))
+        is_pr_list = bool(_GH_PR_LIST_CMD_RE.search(cmd_str))
+        is_git_push = any(
+            _parse_git_segment(_tokenize_segment(seg))[0] == "push" for seg in _split_shell_segments(cmd_str)
+        )
+
+        # Extract pushed branches from `git push` output lines (covers `git push` with implicit branch).
+        for m in _GIT_PUSH_OUT_RE.finditer(output):
+            self._record_branch(m.group(1), "pushed", ts_ms, worktree=git_dir)
+
+        # Extract commit branch + FM IDs from `git commit` summary lines `[branch sha] FM-123: ...`.
+        for m in _GIT_COMMIT_OUT_RE.finditer(output):
+            self._extract_fm_from_text(m.group(1), ts_ms, allow_lowercase_fm=True)
+            self._extract_fm_from_text(m.group(2), ts_ms, allow_lowercase_fm=True)
+
+        creating_branch_m = _GH_CREATING_PR_RE.search(output)
+        creating_branch = creating_branch_m.group(1) if creating_branch_m else None
+
+        # Gather all PR URLs and owner/repo#N matches in this output.
+        url_matches = list(_GH_PR_URL_RE.finditer(output))
+        shorthand_matches = list(_OWNER_REPO_PR_RE.finditer(output))
+        distinct_prs: set[tuple[str, int]] = {(m.group(1).lower(), int(m.group(2))) for m in url_matches}
+        distinct_prs.update((m.group(1).lower(), int(m.group(2))) for m in shorthand_matches)
+
+        # Big PR tables / `gh pr list` outputs must NEVER promote rows to created/pushed.
+        is_table_dump = is_pr_list or len(distinct_prs) >= 5
+        if is_table_dump:
+            recorded = 0
+            for m in url_matches:
+                if recorded >= 3:
+                    break
+                self._record_pr(m.group(1), int(m.group(2)), "mentioned", ts_ms, url=m.group(0))
+                recorded += 1
+            for m in shorthand_matches:
+                if recorded >= 3:
+                    break
+                self._record_pr(m.group(1), int(m.group(2)), "mentioned", ts_ms)
+                recorded += 1
+            return
+
+        if is_pr_create or creating_branch:
+            role = "created"
+        elif is_pr_write or is_git_push:
+            role = "pushed"
+        else:
+            role = "mentioned"
+
+        for m in url_matches:
+            key = self._record_pr(m.group(1), int(m.group(2)), role, ts_ms, url=m.group(0))
+            if creating_branch:
+                self.branch_to_pr[creating_branch] = key
+        for m in shorthand_matches:
+            repo, num = m.group(1), int(m.group(2))
+            if (repo.lower(), num) not in {(u.group(1).lower(), int(u.group(2))) for u in url_matches}:
+                self._record_pr(repo, num, role if role != "created" else "mentioned", ts_ms)
+
+    def finalize(self, *, max_work_prs: int = 10, max_mentioned_prs: int = 5, max_branches: int = 10, max_fm: int = 10) -> dict[str, Any]:
+        work_prs = [p for p in self.prs.values() if p.get("role") in ("created", "pushed")]
+        mentioned_prs = [p for p in self.prs.values() if p.get("role") == "mentioned"]
+        work_prs.sort(key=lambda p: (p.get("ts_ms", 0), _PR_ROLE_RANK.get(p["role"], 0)), reverse=True)
+        mentioned_prs.sort(key=lambda p: p.get("ts_ms", 0), reverse=True)
+        prs_out = work_prs[:max_work_prs] + mentioned_prs[:max_mentioned_prs]
+
+        branches_out = sorted(
+            self.branches.values(),
+            key=lambda b: (b.get("ts_ms", 0), _BRANCH_ROLE_RANK.get(b.get("role", "checked_out"), 0)),
+            reverse=True,
+        )[:max_branches]
+
+        fm_out = [
+            {"id": fid, "ts_ms": ts}
+            for fid, ts in sorted(self.fm.items(), key=lambda kv: kv[1], reverse=True)[:max_fm]
+        ]
+
+        newest_work_ms = 0
+        for p in work_prs:
+            if (p.get("ts_ms") or 0) > newest_work_ms:
+                newest_work_ms = p["ts_ms"]
+        for b in branches_out:
+            if (b.get("ts_ms") or 0) > newest_work_ms:
+                newest_work_ms = b["ts_ms"]
+
+        return {
+            "prs": prs_out,
+            "branches": branches_out,
+            "fm": fm_out,
+            "newest_work_ref_ms": newest_work_ms or None,
+        }
+
+
+def _extract_tool_result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            b.get("text", "")
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        ]
+        return "\n".join(parts)
+    return ""
+
+
+def _parse_claude_transcript_incremental(
     path: Path,
     *,
     max_prompts: int = 5,
     prompt_max_chars: int = 240,
     reply_max_chars: int = 320,
-) -> dict[str, Any]:
-    """Single-pass parse of a Claude Code session JSONL for title, last reply, prompts, and /clear lineage."""
-    custom_title = ""
-    ai_title = ""
-    summary = ""
-    agent_name = ""
-    last_reply = ""
-    last_activity_ms: int | None = None
-    prompts: list[dict[str, Any]] = []
-    derived_from_ids: list[str] = []
-    has_clear = False
+    prev_state: dict[str, Any] | None = None,
+    start_offset: int = 0,
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """Incremental single-pass parse of a Claude Code JSONL (resumable from byte offset)."""
+    st = prev_state or {}
+    custom_title = st.get("custom_title") or ""
+    ai_title = st.get("ai_title") or ""
+    summary = st.get("summary") or ""
+    agent_name = st.get("agent_name") or ""
+    title_ts_ms: int | None = st.get("title_ts_ms")
+    last_reply = st.get("last_reply") or ""
+    last_activity_ms: int | None = st.get("last_activity_ms")
+    prompts: list[dict[str, Any]] = list(st.get("prompts") or [])
+    derived_from_ids: list[str] = list(st.get("derived_from_ids") or [])
+    has_clear: bool = bool(st.get("has_clear", False))
+    pending_bash: dict[str, str] = dict(st.get("pending_bash") or {})
+    refs = WorkRefsTracker(st.get("refs"))
+    end_offset = start_offset
 
     try:
-        with path.open(encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
+        with path.open("rb") as fh:
+            if start_offset > 0:
+                fh.seek(start_offset)
+            for raw_line in fh:
+                end_offset = fh.tell()
+                line = raw_line.decode("utf-8", errors="ignore")
                 if not line.strip():
                     continue
                 try:
@@ -1010,25 +1730,41 @@ def parse_claude_transcript(
                         has_clear = True
                 elif rec_type == "custom-title" and isinstance(obj.get("customTitle"), str):
                     val = _clean_title(obj["customTitle"])
-                    if val:
+                    if val and val != custom_title:
                         custom_title = val
+                        if ts_ms is not None or last_activity_ms is not None:
+                            title_ts_ms = ts_ms or last_activity_ms
                 elif rec_type == "ai-title" and isinstance(obj.get("aiTitle"), str):
                     val = _clean_title(obj["aiTitle"])
-                    if val:
+                    if val and val != ai_title:
                         ai_title = val
+                        if not custom_title and (ts_ms is not None or last_activity_ms is not None):
+                            title_ts_ms = ts_ms or last_activity_ms
                 elif rec_type == "summary" and isinstance(obj.get("summary"), str):
                     val = _clean_title(obj["summary"])
-                    if val:
+                    if val and val != summary:
                         summary = val
+                        if not custom_title and not ai_title and (ts_ms is not None or last_activity_ms is not None):
+                            title_ts_ms = ts_ms or last_activity_ms
                 elif rec_type == "agent-name" and isinstance(obj.get("agentName"), str):
                     val = _clean_title(obj["agentName"])
                     if val:
                         agent_name = val
                 elif rec_type == "user":
-                    if obj.get("isMeta") or obj.get("isSidechain"):
-                        continue
                     msg = obj.get("message") or {}
                     content = msg.get("content")
+                    # Pair Bash tool_result blocks with their originating tool_use command for work-ref extraction.
+                    if isinstance(content, list):
+                        for b in content:
+                            if isinstance(b, dict) and b.get("type") == "tool_result":
+                                tid = b.get("tool_use_id")
+                                cmd = pending_bash.pop(str(tid), None) if tid else None
+                                out_txt = _extract_tool_result_text(b.get("content"))
+                                if out_txt and (cmd is not None or _GH_PR_URL_RE.search(out_txt)):
+                                    refs.observe_shell_output(cmd, out_txt, ts_ms)
+
+                    if obj.get("isMeta") or obj.get("isSidechain"):
+                        continue
                     text = ""
                     if isinstance(content, str):
                         text = content
@@ -1042,12 +1778,15 @@ def parse_claude_transcript(
                     if "<command-name>/clear</command-name>" in text or text.strip() == "/clear":
                         has_clear = True
                     if is_real_user_prompt(text):
+                        refs.observe_text(text, ts_ms)
                         prompts.append(
                             {
                                 "text": truncate_middle(text, prompt_max_chars),
                                 "timestamp": _ms_to_iso(ts_ms) or (ts_raw if isinstance(ts_raw, str) else None),
                             }
                         )
+                        if len(prompts) > max_prompts * 2:
+                            prompts = prompts[-max_prompts:]
                 elif rec_type == "assistant":
                     if obj.get("isSidechain"):
                         continue
@@ -1057,44 +1796,107 @@ def parse_claude_transcript(
                     if isinstance(content, str):
                         text = content
                     elif isinstance(content, list):
-                        parts = [
-                            b.get("text", "")
-                            for b in content
-                            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
-                        ]
+                        parts = []
+                        for b in content:
+                            if not isinstance(b, dict):
+                                continue
+                            bt = b.get("type")
+                            if bt == "text" and isinstance(b.get("text"), str):
+                                parts.append(b["text"])
+                            elif bt == "tool_use" and b.get("name") == "Bash":
+                                inp = b.get("input") or {}
+                                cmd = inp.get("command") if isinstance(inp, dict) else None
+                                if isinstance(cmd, str) and cmd:
+                                    refs.observe_shell_command(cmd, ts_ms)
+                                    tid = b.get("id")
+                                    if tid:
+                                        pending_bash[str(tid)] = cmd
+                                        if len(pending_bash) > 64:
+                                            oldest = next(iter(pending_bash))
+                                            pending_bash.pop(oldest, None)
                         text = "\n".join(parts)
                     cleaned = text.strip()
                     if cleaned:
+                        refs.observe_text(cleaned, ts_ms)
                         last_reply = truncate_middle(cleaned, reply_max_chars)
     except OSError:
         pass
 
-    recent_prompts = list(reversed(prompts[-max_prompts:]))
-    return {
+    prompts = prompts[-max_prompts:]
+    recent_prompts = list(reversed(prompts))
+    finalized_refs = refs.finalize()
+    data = {
         "title": custom_title or ai_title or summary or agent_name or None,
+        "title_ts_ms": title_ts_ms,
         "last_agent_message": last_reply or None,
         "last_user_prompts": recent_prompts,
         "last_activity_ms": last_activity_ms,
         "derived_from_ids": derived_from_ids,
         "has_clear": has_clear,
+        "refs": finalized_refs,
     }
+    next_state = {
+        "custom_title": custom_title,
+        "ai_title": ai_title,
+        "summary": summary,
+        "agent_name": agent_name,
+        "title_ts_ms": title_ts_ms,
+        "last_reply": last_reply,
+        "last_activity_ms": last_activity_ms,
+        "prompts": prompts,
+        "derived_from_ids": derived_from_ids[-10:],
+        "has_clear": has_clear,
+        "pending_bash": pending_bash,
+        "refs": refs.to_state(),
+    }
+    return data, next_state, end_offset
 
 
-def parse_agy_transcript(
+def _decode_agy_command(raw: str) -> str:
+    """Unwrap JSON-encoded CommandLine strings emitted in agy transcript.jsonl."""
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"':
+        if s[-1] == '"':
+            try:
+                decoded = json.loads(s)
+                if isinstance(decoded, str):
+                    return decoded
+            except json.JSONDecodeError:
+                pass
+        # Truncated compact-transcript string: strip leading quote and decode common escapes.
+        return s[1:].rstrip('"').replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t")
+    return raw
+
+
+def _parse_agy_transcript_incremental(
     path: Path,
     *,
     max_prompts: int = 5,
     prompt_max_chars: int = 240,
     reply_max_chars: int = 320,
-) -> dict[str, Any]:
-    """Single-pass parse of an agy brain/<id>/.system_generated/logs/transcript.jsonl."""
-    last_reply = ""
-    last_activity_ms: int | None = None
-    prompts: list[dict[str, Any]] = []
+    prev_state: dict[str, Any] | None = None,
+    start_offset: int = 0,
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """Incremental single-pass parse of an agy transcript.jsonl (resumable from byte offset)."""
+    st = prev_state or {}
+    last_reply = st.get("last_reply") or ""
+    last_activity_ms: int | None = st.get("last_activity_ms")
+    first_ts_ms: int | None = st.get("first_ts_ms")
+    prompts: list[dict[str, Any]] = list(st.get("prompts") or [])
+    pending_cmds: list[str | None] = list(st.get("pending_cmds") or [])
+    bg_task_cmds: dict[str, str] = dict(st.get("bg_task_cmds") or {})
+    refs = WorkRefsTracker(st.get("refs"))
+    end_offset = start_offset
+
+    task_id_re = re.compile(r"(?:task\s+id[:\s\"]+|background\s+task\s+)([a-zA-Z0-9_/-]+/task-\d+)", re.IGNORECASE)
 
     try:
-        with path.open(encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
+        with path.open("rb") as fh:
+            if start_offset > 0:
+                fh.seek(start_offset)
+            for raw_line in fh:
+                end_offset = fh.tell()
+                line = raw_line.decode("utf-8", errors="ignore")
                 if not line.strip():
                     continue
                 try:
@@ -1106,34 +1908,125 @@ def parse_agy_transcript(
                 rec_type = obj.get("type")
                 ts_raw = obj.get("created_at")
                 ts_ms = _parse_iso_ms(ts_raw)
-                if ts_ms is not None and (last_activity_ms is None or ts_ms > last_activity_ms):
-                    last_activity_ms = ts_ms
+                if ts_ms is not None:
+                    if first_ts_ms is None:
+                        first_ts_ms = ts_ms
+                    if last_activity_ms is None or ts_ms > last_activity_ms:
+                        last_activity_ms = ts_ms
 
                 if rec_type == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
                     content = obj.get("content")
                     if isinstance(content, str):
                         unwrapped = unwrap_user_prompt(content)
                         if is_real_user_prompt(unwrapped):
+                            refs.observe_text(unwrapped, ts_ms)
                             prompts.append(
                                 {
                                     "text": truncate_middle(unwrapped, prompt_max_chars),
                                     "timestamp": _ms_to_iso(ts_ms) or (ts_raw if isinstance(ts_raw, str) else None),
                                 }
                             )
+                            if len(prompts) > max_prompts * 2:
+                                prompts = prompts[-max_prompts:]
                 elif rec_type == "PLANNER_RESPONSE":
                     content = obj.get("content")
                     if isinstance(content, str) and content.strip():
+                        refs.observe_text(content, ts_ms)
                         last_reply = truncate_middle(content.strip(), reply_max_chars)
+                    tcs = obj.get("tool_calls") or []
+                    if isinstance(tcs, list):
+                        for tc in tcs:
+                            if not isinstance(tc, dict):
+                                continue
+                            tname = tc.get("name") or ""
+                            args = tc.get("args") or {}
+                            cmd = None
+                            if tname in ("run_command", "execute_bash", "Bash") and isinstance(args, dict):
+                                raw_cmd = args.get("CommandLine") or args.get("command")
+                                if isinstance(raw_cmd, str) and raw_cmd:
+                                    cmd = _decode_agy_command(raw_cmd)
+                            if isinstance(cmd, str) and cmd:
+                                refs.observe_shell_command(cmd, ts_ms)
+                                pending_cmds.append(cmd)
+                            else:
+                                pending_cmds.append(None)
+                        if len(pending_cmds) > 64:
+                            pending_cmds = pending_cmds[-64:]
+                elif rec_type == "GENERIC":
+                    cmd = pending_cmds.pop(0) if pending_cmds else None
+                    content = obj.get("content")
+                    if isinstance(content, str) and content:
+                        if cmd and "Tool is running as a background task" in content:
+                            tm = task_id_re.search(content)
+                            if tm:
+                                bg_task_cmds[tm.group(1)] = cmd
+                                if len(bg_task_cmds) > 32:
+                                    bg_task_cmds.pop(next(iter(bg_task_cmds)), None)
+                        if cmd is not None or _GH_PR_URL_RE.search(content):
+                            refs.observe_shell_output(cmd, content, ts_ms)
+                elif rec_type == "SYSTEM_MESSAGE":
+                    content = obj.get("content")
+                    if isinstance(content, str) and content:
+                        tm = task_id_re.search(content)
+                        cmd = bg_task_cmds.pop(tm.group(1), None) if tm else None
+                        if cmd is not None or _GH_PR_URL_RE.search(content):
+                            refs.observe_shell_output(cmd, content, ts_ms)
     except OSError:
         pass
 
-    recent_prompts = list(reversed(prompts[-max_prompts:]))
-    return {
+    prompts = prompts[-max_prompts:]
+    recent_prompts = list(reversed(prompts))
+    finalized_refs = refs.finalize()
+    data = {
         "title": None,
+        "title_ts_ms": first_ts_ms,
         "last_agent_message": last_reply or None,
         "last_user_prompts": recent_prompts,
         "last_activity_ms": last_activity_ms,
+        "refs": finalized_refs,
     }
+    next_state = {
+        "last_reply": last_reply,
+        "last_activity_ms": last_activity_ms,
+        "first_ts_ms": first_ts_ms,
+        "prompts": prompts,
+        "pending_cmds": pending_cmds[-16:],
+        "bg_task_cmds": bg_task_cmds,
+        "refs": refs.to_state(),
+    }
+    return data, next_state, end_offset
+
+
+def parse_claude_transcript(
+    path: Path,
+    *,
+    max_prompts: int = 5,
+    prompt_max_chars: int = 240,
+    reply_max_chars: int = 320,
+) -> dict[str, Any]:
+    data, _, _ = _parse_claude_transcript_incremental(
+        path,
+        max_prompts=max_prompts,
+        prompt_max_chars=prompt_max_chars,
+        reply_max_chars=reply_max_chars,
+    )
+    return data
+
+
+def parse_agy_transcript(
+    path: Path,
+    *,
+    max_prompts: int = 5,
+    prompt_max_chars: int = 240,
+    reply_max_chars: int = 320,
+) -> dict[str, Any]:
+    data, _, _ = _parse_agy_transcript_incremental(
+        path,
+        max_prompts=max_prompts,
+        prompt_max_chars=prompt_max_chars,
+        reply_max_chars=reply_max_chars,
+    )
+    return data
 
 
 def _find_agy_transcript(home_dir: Path, conversation_id: str) -> Path | None:
@@ -1150,16 +2043,24 @@ def _get_cached_transcript_summary(
     path: Path | None,
     cache: dict[str, Any],
 ) -> tuple[dict[str, Any], bool]:
-    """Return (parsed_summary, cache_dirty) using (mtime_ns, size) caching."""
-    empty = {"title": None, "last_agent_message": None, "last_user_prompts": [], "last_activity_ms": None}
+    """Return (parsed_summary, cache_dirty) using incremental (mtime_ns, size, byte_offset) caching."""
+    empty_refs = {"prs": [], "branches": [], "fm": [], "newest_work_ref_ms": None}
+    empty = {
+        "title": None,
+        "title_ts_ms": None,
+        "last_agent_message": None,
+        "last_user_prompts": [],
+        "last_activity_ms": None,
+        "refs": empty_refs,
+    }
     if not path:
         return empty, False
     try:
         st = path.stat()
     except OSError:
         return empty, False
-    # Bump cache key version whenever parsing logic changes so stale cached entries refresh automatically.
-    key = f"v3:{kind}:{path}"
+    # Bump cache key version whenever parsing/ref schema changes so stale entries refresh cleanly.
+    key = f"v7:{kind}:{path}"
     hit = cache.get(key)
     if (
         isinstance(hit, dict)
@@ -1169,14 +2070,36 @@ def _get_cached_transcript_summary(
     ):
         return hit["data"], False
 
+    # Incremental seek when the transcript only grew since our last scan.
+    prev_state = None
+    start_offset = 0
+    if (
+        isinstance(hit, dict)
+        and isinstance(hit.get("offset"), int)
+        and 0 < hit["offset"] <= st.st_size
+        and isinstance(hit.get("state"), dict)
+    ):
+        prev_state = hit["state"]
+        start_offset = hit["offset"]
+
     if kind == "claude":
-        data = parse_claude_transcript(path)
+        data, next_state, end_offset = _parse_claude_transcript_incremental(
+            path, prev_state=prev_state, start_offset=start_offset
+        )
     elif kind == "agy":
-        data = parse_agy_transcript(path)
+        data, next_state, end_offset = _parse_agy_transcript_incremental(
+            path, prev_state=prev_state, start_offset=start_offset
+        )
     else:
         return empty, False
 
-    cache[key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "data": data}
+    cache[key] = {
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "offset": end_offset,
+        "state": next_state,
+        "data": data,
+    }
     return data, True
 
 
@@ -1450,8 +2373,10 @@ def collect_sessions(
                 summary = {
                     **summary,
                     "title": summary.get("title") or prev_summary.get("title"),
+                    "title_ts_ms": summary.get("title_ts_ms") or prev_summary.get("title_ts_ms"),
                     "last_agent_message": prev_summary.get("last_agent_message"),
                     "last_user_prompts": prev_summary.get("last_user_prompts") or [],
+                    "refs": prev_summary.get("refs") or summary.get("refs"),
                     "last_activity_ms": max(
                         summary.get("last_activity_ms") or 0,
                         prev_summary.get("last_activity_ms") or 0,
@@ -1509,6 +2434,13 @@ def collect_sessions(
         valid_ts = [t for t in activity_candidates if isinstance(t, int) and t > 0]
         last_activity_ms = max(valid_ts) if valid_ts else now
 
+        refs_obj = summary.get("refs") or {"prs": [], "branches": [], "fm": [], "newest_work_ref_ms": None}
+        title_ts_ms = summary.get("title_ts_ms")
+        newest_work_ms = refs_obj.get("newest_work_ref_ms")
+        refs_newer_than_title = bool(
+            newest_work_ms and title_ts_ms and newest_work_ms > title_ts_ms + 60_000
+        )
+
         loc = locations.get(addr) or {}
         records.append(
             {
@@ -1521,8 +2453,15 @@ def collect_sessions(
                 "before_clear": before_clear,
                 "idle_minutes": idle_mins,
                 "title": title,
+                "title_ts_ms": title_ts_ms,
+                "refs_newer_than_title": refs_newer_than_title,
                 "last_agent_message": last_agent_msg,
                 "last_user_prompts": summary.get("last_user_prompts") or [],
+                "refs": {
+                    "prs": refs_obj.get("prs") or [],
+                    "branches": refs_obj.get("branches") or [],
+                    "fm": refs_obj.get("fm") or [],
+                },
                 "cwd": cwd,
                 "branch": branch,
                 "last_activity_ms": last_activity_ms,
@@ -2681,7 +3620,7 @@ MOD_SPECS: dict[str, tuple[tuple[str, ...], str]] = {
         """herdr-app do tab.new '{"name":"Hibernate","mod":"hibernate"}'""",
     ),
     "agent-board": (
-        ("mod.json", "main.js", "jsconfig.json", "keys.json"),
+        ("mod.json", "main.js", "search.js", "jsconfig.json", "keys.json"),
         """herdr-app do tab.new '{"name":"Agents","mod":"agent-board"}'""",
     ),
 }

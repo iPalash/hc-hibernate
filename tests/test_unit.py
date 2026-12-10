@@ -360,7 +360,7 @@ class TestInstallMod(unittest.TestCase):
             dest_ab = root / "herdr-app" / "mods" / "agent-board"
             dst_ab, copied_ab = hh.install_mod_files(dest=dest_ab, mod_name="agent-board")
             self.assertEqual(dst_ab, dest_ab)
-            self.assertEqual(set(copied_ab), {"mod.json", "main.js", "jsconfig.json", "keys.json"})
+            self.assertEqual(set(copied_ab), {"mod.json", "main.js", "search.js", "jsconfig.json", "keys.json"})
             for name in copied_ab:
                 self.assertTrue((dest_ab / name).is_file())
                 self.assertFalse((dest_ab / name).is_symlink())
@@ -630,6 +630,359 @@ class TestSessionsParsing(unittest.TestCase):
             wt.mkdir()
             (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
             self.assertEqual(hh.read_git_branch(str(wt)), "fix/worktree-test")
+
+
+class TestWorkRefsAndSearch(unittest.TestCase):
+    def test_claude_ref_roles_table_noise_and_branches(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "claude-refs.jsonl"
+            table_rows = "\n".join(
+                f"#{100 + i}\tSample PR {i}\thttps://github.com/acme/widgets/pull/{100 + i}"
+                for i in range(8)
+            )
+            records = [
+                {
+                    "type": "user",
+                    "timestamp": "2026-01-10T09:00:00Z",
+                    "message": {"role": "user", "content": "Review acme/widgets#12 and ship fix"},
+                },
+                {"type": "ai-title", "aiTitle": "Initial widgets review"},
+                # Worktree + branch creation + commit + push + PR create
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-01-10T10:00:00Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "tu-1",
+                                "name": "Bash",
+                                "input": {
+                                    "command": (
+                                        "git -C /work/widgets worktree add /tmp/wt-login -b fm-77/fix-login origin/main"
+                                        " && git -C /tmp/wt-login commit -m 'FM-77: fix token check'"
+                                        " && git -C /tmp/wt-login push -u origin fm-77/fix-login"
+                                    )
+                                },
+                            },
+                            {
+                                "type": "tool_use",
+                                "id": "tu-2",
+                                "name": "Bash",
+                                "input": {
+                                    "command": "gh pr create -R acme/widgets --title 'FM-77: fix login' --body 'Fixes ENG-12'"
+                                },
+                            },
+                            {
+                                "type": "tool_use",
+                                "id": "tu-3",
+                                "name": "Bash",
+                                "input": {
+                                    "command": (
+                                        "gh pr checks 55 -R acme/gizmos 2>&1"
+                                        " && gh issue comment -R acme/tracker 77 --body 'linked'"
+                                    )
+                                },
+                            },
+                            {
+                                "type": "tool_use",
+                                "id": "tu-4",
+                                "name": "Bash",
+                                "input": {"command": "gh pr list -R acme/widgets --limit 20"},
+                            },
+                            {
+                                "type": "tool_use",
+                                "id": "tu-5",
+                                "name": "Bash",
+                                "input": {"command": "git push origin $br && gh pr checks --watch 2>&1"},
+                            },
+                        ],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-01-10T10:01:00Z",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu-1",
+                                "content": " * [new branch] fm-77/fix-login -> fm-77/fix-login\n",
+                            },
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu-2",
+                                "content": (
+                                    "Creating pull request for fm-77/fix-login into main in acme/widgets\n"
+                                    "https://github.com/acme/widgets/pull/42\n"
+                                ),
+                            },
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu-3",
+                                "content": "All checks passing on https://github.com/acme/gizmos/pull/55\n",
+                            },
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu-4",
+                                "content": table_rows,
+                            },
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu-5",
+                                "content": "ok\n",
+                            },
+                        ],
+                    },
+                },
+                # Duplicate ai-title later must not overwrite earlier title_ts_ms
+                {"type": "ai-title", "aiTitle": "Initial widgets review"},
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+            parsed = hh.parse_claude_transcript(p)
+            refs = parsed["refs"]
+            prs_by_num = {(pr["repo"], pr["number"]): pr for pr in refs["prs"]}
+
+            self.assertEqual(prs_by_num[("acme/widgets", 42)]["role"], "created")
+            self.assertEqual(prs_by_num[("acme/gizmos", 55)]["role"], "pushed")
+            # Mentioned PR #12 stays mentioned; table rows must NEVER become created/pushed.
+            for pr in refs["prs"]:
+                if 100 <= pr["number"] < 108:
+                    self.assertEqual(pr["role"], "mentioned")
+            # Compound command must not leak `-R acme/tracker` onto a PR or parse `2>&1` as PR #2.
+            self.assertFalse(any(pr["repo"] == "acme/tracker" for pr in refs["prs"]))
+            self.assertFalse(any(pr["number"] == 2 for pr in refs["prs"]))
+            # Capped mentioned list (<= 5).
+            mentioned = [pr for pr in refs["prs"] if pr["role"] == "mentioned"]
+            self.assertLessEqual(len(mentioned), 5)
+
+            # Branches + worktrees (no `$br` or `origin/main`).
+            br_names = [b["name"] for b in refs["branches"]]
+            self.assertIn("fm-77/fix-login", br_names)
+            self.assertNotIn("$br", br_names)
+            self.assertNotIn("origin/main", br_names)
+            wt_by_br = {b["name"]: b["worktree"] for b in refs["branches"]}
+            self.assertEqual(wt_by_br["fm-77/fix-login"], "/tmp/wt-login")
+
+            # FM & Linear IDs extracted.
+            fm_ids = [f["id"] for f in refs["fm"]]
+            self.assertIn("FM-77", fm_ids)
+            self.assertIn("ENG-12", fm_ids)
+
+            # Title timestamp stays at 09:00 while work refs are at 10:01 -> newer than title.
+            self.assertIsNotNone(parsed["title_ts_ms"])
+            self.assertGreater(refs["newest_work_ref_ms"], parsed["title_ts_ms"])
+
+    def test_agy_ref_extraction_and_incremental_offset_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "transcript.jsonl"
+            initial_lines = [
+                {
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "created_at": "2026-01-10T08:00:00Z",
+                    "content": "Create a PR for widgets",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-01-10T08:05:00Z",
+                    "content": "Creating branch and opening PR.",
+                    "tool_calls": [
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": json.dumps(
+                                    "git -C /work/widgets checkout -b fm-88/cache-fix && git -C /work/widgets push -u origin fm-88/cache-fix"
+                                )
+                            },
+                        },
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": json.dumps(
+                                    "gh pr create -R acme/widgets --title 'FM-88: cache fix'"
+                                )
+                            },
+                        },
+                    ],
+                },
+                {
+                    "type": "GENERIC",
+                    "created_at": "2026-01-10T08:05:05Z",
+                    "content": " * [new branch] fm-88/cache-fix -> fm-88/cache-fix\n",
+                },
+                {
+                    "type": "GENERIC",
+                    "created_at": "2026-01-10T08:05:10Z",
+                    "content": "Tool is running as a background task with task id: demo/task-7\n",
+                },
+                {
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-01-10T08:05:20Z",
+                    "content": (
+                        "Background task demo/task-7 finished:\n"
+                        "https://github.com/acme/widgets/pull/88\n"
+                    ),
+                },
+            ]
+            p.write_text("\n".join(json.dumps(r) for r in initial_lines) + "\n", encoding="utf-8")
+
+            cache: dict = {}
+            s1, dirty1 = hh._get_cached_transcript_summary("agy", p, cache)
+            self.assertTrue(dirty1)
+            self.assertEqual(s1["refs"]["prs"][0]["number"], 88)
+            self.assertEqual(s1["refs"]["prs"][0]["role"], "created")
+            self.assertEqual(s1["refs"]["branches"][0]["name"], "fm-88/cache-fix")
+            self.assertEqual(s1["refs"]["fm"][0]["id"], "FM-88")
+
+            # Warm cache hit (unchanged mtime/size).
+            s2, dirty2 = hh._get_cached_transcript_summary("agy", p, cache)
+            self.assertFalse(dirty2)
+            self.assertEqual(s2, s1)
+
+            # Append a new command + output; incremental seek must preserve PR #88 AND add PR #99.
+            extra_lines = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-01-10T09:00:00Z",
+                    "content": "Commenting on follow-up PR.",
+                    "tool_calls": [
+                        {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": json.dumps(
+                                    "gh pr comment 99 -R acme/gizmos --body 'Verified'"
+                                )
+                            },
+                        }
+                    ],
+                },
+                {
+                    "type": "GENERIC",
+                    "created_at": "2026-01-10T09:00:05Z",
+                    "content": "https://github.com/acme/gizmos/pull/99#issuecomment-1\n",
+                },
+            ]
+            with p.open("a", encoding="utf-8") as fh:
+                for rec in extra_lines:
+                    fh.write(json.dumps(rec) + "\n")
+
+            s3, dirty3 = hh._get_cached_transcript_summary("agy", p, cache)
+            self.assertTrue(dirty3)
+            roles = {(pr["short_repo"], pr["number"]): pr["role"] for pr in s3["refs"]["prs"]}
+            self.assertEqual(roles[("widgets", 88)], "created")
+            self.assertEqual(roles[("gizmos", 99)], "pushed")
+            # Most recent work PR (#99 at 09:00) sorts ahead of older #88 (08:05).
+            self.assertEqual(s3["refs"]["prs"][0]["number"], 99)
+
+    def test_agent_board_js_search_ranking_and_numeric_queries(self):
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        search_js = (Path(__file__).resolve().parent.parent / "mods" / "agent-board" / "search.js").as_uri()
+        sessions = [
+            {
+                "address": "t1",
+                "title": "Old auth discussion",
+                "last_activity_ms": 1000,
+                "refs_newer_than_title": True,
+                "refs": {
+                    "prs": [
+                        {
+                            "repo": "acme/widgets",
+                            "short_repo": "widgets",
+                            "number": 42,
+                            "url": "https://github.com/acme/widgets/pull/42",
+                            "role": "created",
+                            "ts_ms": 5000,
+                        }
+                    ],
+                    "branches": [{"name": "fm-77/fix-login", "worktree": "/tmp/wt-42", "role": "pushed", "ts_ms": 5000}],
+                    "fm": [{"id": "FM-77", "ts_ms": 5000}],
+                },
+            },
+            {
+                "address": "t2",
+                "title": "Reviewing branch",
+                "last_activity_ms": 2000,
+                "refs": {
+                    "prs": [
+                        {
+                            "repo": "acme/widgets",
+                            "short_repo": "widgets",
+                            "number": 42,
+                            "url": "https://github.com/acme/widgets/pull/42",
+                            "role": "pushed",
+                            "ts_ms": 4000,
+                        }
+                    ],
+                    "branches": [],
+                    "fm": [],
+                },
+            },
+            {
+                "address": "t3",
+                "title": "Printed PR table",
+                "last_activity_ms": 9000,
+                "refs": {
+                    "prs": [
+                        {
+                            "repo": "acme/widgets",
+                            "short_repo": "widgets",
+                            "number": 42,
+                            "url": "https://github.com/acme/widgets/pull/42",
+                            "role": "mentioned",
+                            "ts_ms": 9000,
+                        }
+                    ],
+                    "branches": [],
+                    "fm": [],
+                },
+            },
+            {
+                "address": "t4",
+                "title": "Step 4 done, phase 2 next (port 1420)",
+                "last_activity_ms": 9500,
+                "last_agent_message": "Checked 4 items and 2 warnings in 1420ms",
+                "refs": {"prs": [], "branches": [], "fm": []},
+            },
+        ]
+        script = f"""
+import {{ rankSessions, topWorkRefs }} from {json.dumps(search_js)};
+const sessions = {json.dumps(sessions)};
+const out = {{
+  q42: rankSessions(sessions, "42").map(r => ({{ addr: r.item.address, badge: r.matchedField, score: r.score }})),
+  qHash42: rankSessions(sessions, "#42").map(r => r.item.address),
+  qPull42: rankSessions(sessions, "pull/42").map(r => r.item.address),
+  qRepo42: rankSessions(sessions, "widgets#42").map(r => ({{ addr: r.item.address, badge: r.matchedField }})),
+  qFull42: rankSessions(sessions, "acme/widgets#42").map(r => r.item.address),
+  qFm77: rankSessions(sessions, "fm-77").map(r => ({{ addr: r.item.address, badge: r.matchedField }})),
+  topRefsT1: topWorkRefs(sessions[0], 2),
+}};
+console.log(JSON.stringify(out));
+"""
+        raw = subprocess.check_output(["node", "--input-type=module", "-e", script], text=True)
+        res = json.loads(raw)
+
+        # Numeric query "42": created (t1) > pushed (t2) > mentioned (t3); t4 ("4...2" / "1420") MUST NOT match!
+        self.assertEqual([r["addr"] for r in res["q42"]], ["t1", "t2", "t3"])
+        self.assertEqual(res["q42"][0]["badge"], "PR")
+        self.assertEqual(res["q42"][1]["badge"], "PR")
+        self.assertEqual(res["q42"][2]["badge"], "PR (mentioned)")
+        self.assertGreater(res["q42"][0]["score"], res["q42"][1]["score"])
+        self.assertGreater(res["q42"][1]["score"], res["q42"][2]["score"])
+
+        self.assertEqual(res["qHash42"], ["t1", "t2", "t3"])
+        self.assertEqual(res["qPull42"], ["t1", "t2", "t3"])
+        self.assertEqual(res["qFull42"], ["t1", "t2", "t3"])
+        self.assertEqual([r["addr"] for r in res["qRepo42"]], ["t1", "t2", "t3"])
+        self.assertEqual(res["qRepo42"][0]["badge"], "PR")
+
+        self.assertEqual([r["addr"] for r in res["qFm77"]], ["t1"])
+        self.assertEqual(res["qFm77"][0]["badge"], "FM")
+        self.assertEqual(res["topRefsT1"], ["PR widgets#42", "fm-77/fix-login"])
 
 
 class TestProcessTreeAndGuards(unittest.TestCase):
